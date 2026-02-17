@@ -1,6 +1,10 @@
 #include "core/registration.h"
 #include "moe_ops.h"
 
+#ifdef ENABLE_MOE_CUTLASS_SM90
+#include "cutlass_moe_ops.h"
+#endif
+
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
   // Apply topk softmax to the gating outputs.
   m.def(
@@ -124,6 +128,24 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "routed_scaling_factor, Tensor bias, int scoring_func) -> (Tensor, "
       "Tensor)");
   m.impl("grouped_topk", torch::kCUDA, &grouped_topk);
+#endif
+
+  // ==========================================================================
+  // CUTLASS SM90 MoE Grouped GEMM (expert-packed format)
+  // Gated by ENABLE_MOE_CUTLASS_SM90 — only built for SM90+ with CUDA >= 12.0
+  // ==========================================================================
+#ifdef ENABLE_MOE_CUTLASS_SM90
+  m.def(
+      "dispatch_moe_shrink_packed(Tensor! y_packed, Tensor x_packed, "
+      "Tensor expert_offsets_padded, Tensor num_tokens_per_expert, "
+      "Tensor w_ptr, Tensor s, Tensor tmp) -> ()");
+  m.impl("dispatch_moe_shrink_packed", torch::kCUDA, &dispatch_moe_shrink_packed);
+
+  m.def(
+      "dispatch_moe_expand_packed(Tensor! y_packed, Tensor x_packed, "
+      "Tensor expert_offsets_padded, Tensor num_tokens_per_expert, "
+      "Tensor w_ptr, Tensor s, Tensor tmp) -> ()");
+  m.impl("dispatch_moe_expand_packed", torch::kCUDA, &dispatch_moe_expand_packed);
 #endif
 }
 

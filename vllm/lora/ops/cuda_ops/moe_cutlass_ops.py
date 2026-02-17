@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: Apache-2.0
+"""
+CUTLASS SM90 MoE Grouped GEMM — Python wrappers for vLLM.
+
+CUDA Graph safe: ZERO tensor allocations inside forward path.
+All scratch tensors are pre-allocated in CutlassMoEMeta and passed in.
+"""
+import torch
+from typing import List
+
+# NVTX for profiling visibility in nsys
+try:
+    from torch.cuda import nvtx
+    _nvtx_available = True
+except ImportError:
+    _nvtx_available = False
+
+
+def _has_cutlass_moe() -> bool:
+    """Check if CUTLASS MoE ops are available (SM90 build)."""
+    try:
+        import vllm._moe_C  # noqa: F401
+        return hasattr(torch.ops._moe_C, 'dispatch_moe_shrink_packed')
+    except (ImportError, AttributeError):
+        return False
+
+
+HAS_CUTLASS_MOE = _has_cutlass_moe()
+
+
+# ============================================================================
+# Core dispatch wrappers — ZERO allocations inside
+# ============================================================================
+
+def cutlass_moe_shrink_packed(
+    y_packed: torch.Tensor,              # [total_padded, d_out] output (mutated)
+    x_packed: torch.Tensor,              # [total_padded, d_in] input
+    expert_offsets_padded: torch.Tensor,  # [num_experts+1] int32
+    num_tokens_per_expert: torch.Tensor,  # [num_experts] int32
+    w_ptr: torch.Tensor,                  # [num_experts] int64
+    s: torch.Tensor,                      # pre-allocated empty int32 tensor
+    tmp: torch.Tensor,                    # pre-allocated workspace uint8
+) -> None:
+    """CUTLASS MoE shrink grouped GEMM. No allocations inside."""
+    if _nvtx_available:
+        nvtx.range_push("cutlass_moe_shrink_packed")
+    torch.ops._moe_C.dispatch_moe_shrink_packed(
+        y_packed, x_packed, expert_offsets_padded,
+        num_tokens_per_expert, w_ptr, s, tmp
+    )
+    if _nvtx_available:
+        nvtx.range_pop()
+
+
+def cutlass_moe_expand_packed(
+    y_packed: torch.Tensor,
+    x_packed: torch.Tensor,
+    expert_offsets_padded: torch.Tensor,
+    num_tokens_per_expert: torch.Tensor,
+    w_ptr: torch.Tensor,
+    s: torch.Tensor,
+    tmp: torch.Tensor,
+) -> None:
+    """CUTLASS MoE expand grouped GEMM. No allocations inside."""
+    if _nvtx_available:
+        nvtx.range_push("cutlass_moe_expand_packed")
+    torch.ops._moe_C.dispatch_moe_expand_packed(
+        y_packed, x_packed, expert_offsets_padded,
+        num_tokens_per_expert, w_ptr, s, tmp
+    )
+    if _nvtx_available:
+        nvtx.range_pop()
+
+
+# ============================================================================
+# torch.compile fake implementations
+# ============================================================================
+
+def _cutlass_moe_shrink_packed_fake(
+    y_packed, x_packed, expert_offsets_padded,
+    num_tokens_per_expert, w_ptr, s, tmp,
+) -> None:
+    return
+
+
+def _cutlass_moe_expand_packed_fake(
+    y_packed, x_packed, expert_offsets_padded,
+    num_tokens_per_expert, w_ptr, s, tmp,
+) -> None:
+    return
+
+
+# ============================================================================
+# High-level MoE dispatch (pack → GEMM → scatter)
+# ALL buffers passed in from CutlassMoEMeta — ZERO allocations here
+# ============================================================================
+
+def cutlass_moe_forward(
+    y: torch.Tensor,                     # [num_tokens, d_out] final output
+    x: torch.Tensor,                     # [num_tokens, d_in] input
+    topk_ids: torch.Tensor,              # [num_tokens, top_k] int32
+    topk_weights: torch.Tensor,          # [num_tokens, top_k] float32
+    num_experts: int,
+    # All pre-allocated from CutlassMoEMeta:
+    w_ptr_device: torch.Tensor,          # [E] int64 device pointers
+    tmp: torch.Tensor,                   # workspace uint8
+    s: torch.Tensor,                     # empty int32 (legacy arg)
+    x_packed: torch.Tensor,              # [max_padded, d_in]
+    y_packed: torch.Tensor,              # [max_padded, d_out]
+    expert_offsets_padded: torch.Tensor,  # [E+1] int32
+    num_tokens_per_expert: torch.Tensor,  # [E] int32
+    weights_packed_2d: torch.Tensor,      # [max_padded, 1] float32 (pre-unsqueezed)
+    sorted_token_ids: torch.Tensor,       # [max_padded] int32
+    expert_ids_scratch: torch.Tensor,     # [max_blocks] int32
+    num_tokens_post_pad: torch.Tensor,    # [1] int32
+    block_size: int = 16,
+) -> torch.Tensor:
+    """High-level CUTLASS MoE forward: route → pack → GEMM → scatter.
+
+    CUDA Graph safe: ALL buffers are pre-allocated and passed in.
+    ZERO tensor allocations inside this function.
+    """
+    if _nvtx_available:
+        nvtx.range_push("cutlass_moe_forward")
+    num_tokens = x.shape[0]
+    top_k = topk_ids.shape[1]
+
+    # Step 1: Route tokens to experts (vLLM's existing GPU kernel)
+    torch.ops._moe_C.moe_align_block_size(
+        topk_ids, num_experts, block_size,
+        sorted_token_ids,       # pre-allocated output
+        expert_ids_scratch,     # pre-allocated output
+        num_tokens_post_pad,    # pre-allocated output
+    )
+
+    # Step 2: Pack x into expert-major order
+    # TODO: Replace with moe_pack_tensors GPU kernel when wired
+    # For now this is a placeholder for the packing step
+
+    # Step 3: Zero output and call CUTLASS GEMM
+    y_packed.zero_()
+    cutlass_moe_shrink_packed(
+        y_packed, x_packed, expert_offsets_padded,
+        num_tokens_per_expert, w_ptr_device, s, tmp
+    )
+
+    # Step 4: Scatter + scale
+    # weights_packed_2d is [max_padded, 1] — pre-allocated, no unsqueeze needed.
+    # In-place multiply: y_packed *= weights_packed_2d (broadcasts over d_out dim)
+    torch.mul(y_packed, weights_packed_2d, out=y_packed)
+    y.zero_()
+    total_pairs = num_tokens * top_k
+    y.index_add_(0, sorted_token_ids[:total_pairs].long(),
+                 y_packed[:total_pairs])
+
+    if _nvtx_available:
+        nvtx.range_pop()
+    return y

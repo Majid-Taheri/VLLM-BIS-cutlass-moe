@@ -1083,6 +1083,25 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   endif()
 endif()
 
+# ============================================================================
+# CUTLASS MoE Grouped GEMM (SM90+ only)
+# ============================================================================
+cuda_archs_loose_intersection(MOE_SM90_ARCHS "9.0a" "${CUDA_ARCHS}")
+set(MOE_CUTLASS_SM90_ENABLED FALSE)
+if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0 AND MOE_SM90_ARCHS)
+  set(MOE_SM90_SRCS
+    "csrc/moe/cutlass_moe_ops.cu")
+  set_gencode_flags_for_srcs(
+    SRCS "${MOE_SM90_SRCS}"
+    CUDA_ARCHS "${MOE_SM90_ARCHS}")
+  list(APPEND VLLM_MOE_EXT_SRC "${MOE_SM90_SRCS}")
+  set(MOE_CUTLASS_SM90_ENABLED TRUE)
+  message(STATUS "Building MoE CUTLASS SM90 kernels for archs: ${MOE_SM90_ARCHS}")
+else()
+  message(STATUS "Not building MoE CUTLASS SM90 kernels as no compatible archs found"
+                 " in CUDA target architectures")
+endif()
+
 message(STATUS "Enabling moe extension.")
 define_extension_target(
   _moe_C
@@ -1095,6 +1114,10 @@ define_extension_target(
   INCLUDE_DIRECTORIES ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
   USE_SABI 3
   WITH_SOABI)
+
+if(MOE_CUTLASS_SM90_ENABLED)
+  target_compile_definitions(_moe_C PRIVATE ENABLE_MOE_CUTLASS_SM90=1)
+endif()
 
 set(VLLM_LORA_EXT_SRC
   "csrc/lora/torch_bindings.cpp"
