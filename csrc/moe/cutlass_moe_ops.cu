@@ -111,7 +111,7 @@ inline void *align_ptr(void *ptr, size_t alignment) {
 // ============================================================================
 // GPU kernel: precompute_moe_gemm_args
 //
-// Replaces all Python-side per-expert loops. Runs on GPU, reads from
+// Runs on GPU, reads from
 // device-resident tensors only. One thread-block per expert.
 //
 // CUDA Graph safe: no H↔D memcpy, no host logic.

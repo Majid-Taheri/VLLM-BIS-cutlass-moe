@@ -1,11 +1,4 @@
-"""
-Smoke test for CUTLASS MoE Grouped GEMM ops.
-Run on EC2 with H100/H200 GPU in vllm_main env:
 
-    conda activate vllm_main
-    cd /fsx/tahemaji/codes/VLLM-BIS
-    python tests/test_cutlass_moe_smoke.py
-"""
 import torch
 import sys
 

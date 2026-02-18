@@ -8,10 +8,6 @@ Verifies:
 4. GEMM correctness through the Python wrapper
 5. No tensor allocations during forward (CUDA Graph safety)
 
-Run on EC2:
-    conda activate vllm_main
-    cd /fsx/tahemaji/codes/VLLM-BIS
-    python tests/test_cutlass_moe_python_wrapper.py
 """
 import torch
 import sys
