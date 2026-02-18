@@ -156,3 +156,66 @@ def cutlass_moe_forward(
     if _nvtx_available:
         nvtx.range_pop()
     return y
+
+
+# ============================================================================
+# LoRA-on-MoE forward (reuses existing CUTLASS ops — no new kernels)
+# ZERO allocations. No .item(). No H↔D copies. Single stream.
+# ============================================================================
+
+def cutlass_moe_lora_forward(
+    y_packed: torch.Tensor,              # [max_padded, d_out] base GEMM output (mutated: += lora)
+    x_packed: torch.Tensor,              # [max_padded, d_in] packed input (read-only)
+    expert_offsets_padded: torch.Tensor,  # [E+1] int32
+    num_tokens_per_expert: torch.Tensor,  # [E] int32
+    lora_a_ptr: torch.Tensor,            # [E] int64 — per-expert LoRA_A device pointers
+    lora_b_ptr: torch.Tensor,            # [E] int64 — per-expert LoRA_B device pointers
+    y_lora_mid: torch.Tensor,            # [max_padded, lora_rank] scratch (pre-allocated)
+    y_lora_out: torch.Tensor,            # [max_padded, d_out] scratch (pre-allocated)
+    lora_scale_device: torch.Tensor,     # [1] float32 on CUDA — device-resident scale
+    s: torch.Tensor,                     # pre-allocated empty int32 (legacy arg)
+    tmp: torch.Tensor,                   # pre-allocated workspace uint8
+) -> None:
+    """LoRA projection on expert-packed data. Accumulates into y_packed in-place.
+
+    Computes: y_packed += lora_scale * (x_packed @ LoRA_A.T @ LoRA_B.T)
+    Using 2 reused grouped GEMMs + device-tensor scaled add.
+
+    CUDA Graph safe:
+    - ZERO tensor allocations
+    - ZERO .item() calls
+    - ZERO host↔device copies in forward
+    - lora_scale_device is a [1] CUDA tensor — the graph re-reads its value
+      on every replay. To change scale, update in-place outside capture:
+      meta.lora_scale_device[0] = new_value
+    - All buffers pre-allocated in CutlassMoEMeta
+    - All ops on current CUDA stream
+    """
+    if _nvtx_available:
+        nvtx.range_push("cutlass_moe_lora_forward")
+
+    # Step 1: LoRA shrink — y_lora_mid = x_packed @ LoRA_A.T
+    y_lora_mid.zero_()
+    cutlass_moe_shrink_packed(
+        y_lora_mid, x_packed, expert_offsets_padded,
+        num_tokens_per_expert, lora_a_ptr, s, tmp
+    )
+
+    # Step 2: LoRA expand — y_lora_out = y_lora_mid @ LoRA_B.T
+    y_lora_out.zero_()
+    cutlass_moe_expand_packed(
+        y_lora_out, y_lora_mid, expert_offsets_padded,
+        num_tokens_per_expert, lora_b_ptr, s, tmp
+    )
+
+    # Step 3: Scale y_lora_out in-place by device-resident scalar
+    # lora_scale_device is [1] float32 on CUDA — broadcasts over [max_padded, d_out].
+    # During graph replay, PyTorch re-reads this tensor's value from device memory,
+    # so updating meta.lora_scale_device[0] outside capture changes replay behavior.
+    torch.mul(y_lora_out, lora_scale_device, out=y_lora_out)
+
+    # Step 4: Accumulate — y_packed += y_lora_out (alpha=1.0 is constant, graph-safe)
+    torch.add(y_packed, y_lora_out, alpha=1.0, out=y_packed)
+
+    if _nvtx_available:
+        nvtx.range_pop()
