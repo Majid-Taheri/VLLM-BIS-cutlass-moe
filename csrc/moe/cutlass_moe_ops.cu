@@ -185,7 +185,9 @@ bool run_moe_packed_kernel(
     int num_experts,
     int d_in,
     int d_out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float alpha = 1.0f,
+    float beta = 0.0f)
 {
   using cutlass_t = typename cutlass_dtype<DType>::type;
   using Gemm = typename GemmConfig::Gemm;
@@ -235,7 +237,7 @@ bool run_moe_packed_kernel(
     cutlass::gemm::GemmUniversalMode::kGrouped,
     {num_experts, all_problems, nullptr},
     {(const cutlass_t **)ptr_X, s_X, (const cutlass_t **)ptr_W, s_W},
-    {{1.0f, 0.0f}, (const cutlass_t **)ptr_Y, s_C, ptr_Y, s_Y},
+    {{alpha, beta}, (const cutlass_t **)ptr_Y, s_C, ptr_Y, s_Y},
     hw_info
   };
 
@@ -375,4 +377,58 @@ void dispatch_moe_expand_packed(torch::Tensor y_packed,
   }
 
   TORCH_CHECK(ok, "CUTLASS MoE expand packed kernel failed");
+}
+
+// ============================================================================
+// dispatch_moe_expand_packed_add — PyTorch entry point
+// y_packed += alpha * (x_packed @ W.T), uses beta=1.0 epilogue
+// ============================================================================
+void dispatch_moe_expand_packed_add(torch::Tensor y_packed,
+                                    torch::Tensor x_packed,
+                                    torch::Tensor expert_offsets_padded,
+                                    torch::Tensor num_tokens_per_expert,
+                                    torch::Tensor w_ptr,
+                                    torch::Tensor s,
+                                    torch::Tensor tmp,
+                                    double alpha)
+{
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  TORCH_CHECK(y_packed.is_cuda() && x_packed.is_cuda(), "Tensors must be on CUDA");
+  TORCH_CHECK(y_packed.is_contiguous() && x_packed.is_contiguous(), "Must be contiguous");
+  TORCH_CHECK(w_ptr.is_cuda() && w_ptr.scalar_type() == at::kLong, "w_ptr must be int64 CUDA");
+  TORCH_CHECK(expert_offsets_padded.is_cuda(), "expert_offsets must be on CUDA");
+  TORCH_CHECK(num_tokens_per_expert.is_cuda(), "num_tokens_per_expert must be on CUDA");
+
+  int num_experts = num_tokens_per_expert.size(0);
+  int d_in  = x_packed.size(1);
+  int d_out = y_packed.size(1);
+  float alpha_f = static_cast<float>(alpha);
+
+  bool ok = false;
+  if (x_packed.scalar_type() == at::kHalf) {
+    ok = run_moe_packed_kernel<MoeExpandFp16, half>(
+        (half *)y_packed.data_ptr(),
+        (half *)x_packed.data_ptr(),
+        (int64_t *)w_ptr.data_ptr(),
+        (int32_t *)expert_offsets_padded.data_ptr(),
+        (int32_t *)num_tokens_per_expert.data_ptr(),
+        tmp.data_ptr(),
+        num_experts, d_in, d_out, stream,
+        alpha_f, 1.0f);
+  } else if (x_packed.scalar_type() == at::kBFloat16) {
+    ok = run_moe_packed_kernel<MoeExpandBf16, nv_bfloat16>(
+        (nv_bfloat16 *)y_packed.data_ptr(),
+        (nv_bfloat16 *)x_packed.data_ptr(),
+        (int64_t *)w_ptr.data_ptr(),
+        (int32_t *)expert_offsets_padded.data_ptr(),
+        (int32_t *)num_tokens_per_expert.data_ptr(),
+        tmp.data_ptr(),
+        num_experts, d_in, d_out, stream,
+        alpha_f, 1.0f);
+  } else {
+    TORCH_CHECK(false, "Unsupported dtype: ", x_packed.scalar_type());
+  }
+
+  TORCH_CHECK(ok, "CUTLASS MoE expand packed add kernel failed");
 }

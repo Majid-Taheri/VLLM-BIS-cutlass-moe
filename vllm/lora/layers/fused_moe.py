@@ -40,6 +40,8 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize import (
 
 from .utils import _get_lora_device, try_get_optimal_moe_lora_config
 
+USE_CUTLASS_MOE_LORA: bool = envs.VLLM_USE_CUTLASS_MOE_LORA
+
 
 class FusedMoEWithLoRA(BaseLayerWithLoRA):
     def __init__(self, base_layer: FusedMoE) -> None:
@@ -246,6 +248,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                     self.adapter_enabled,
                     fully_sharded=self.fully_sharded,
                     token_lora_mapping=token_lora_mapping,
+                    **self._get_cutlass_lora_kwargs("w13"),
                 )
 
                 result = func(*args, **kwargs)
@@ -316,6 +319,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                     fully_sharded=self.fully_sharded,
                     offset=shard_size_w2 * self.tp_rank if self.fully_sharded else 0,
                     token_lora_mapping=token_lora_mapping,
+                    **self._get_cutlass_lora_kwargs("w2"),
                 )
 
                 result = func(*args, **kwargs)
@@ -414,6 +418,11 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
         self._create_lora_a_weights(max_loras, lora_config)
         self._create_lora_b_weights(max_loras, lora_config)
+
+        # Pre-allocate SMALL scratch buffers for CUTLASS MoE LoRA
+        if USE_CUTLASS_MOE_LORA:
+            self._create_cutlass_lora_scratch(lora_config)
+
         # They will be used by 'LoRALayerWeights.create_dummy_lora_weights'
         # to create a dummy LoRA weights.
         # TODO Optimize this section
@@ -571,6 +580,94 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self.w2_lora_b_stacked[0][
             index, :, : sliced_w2_lora_b.shape[1], : sliced_w2_lora_b.shape[2]
         ].copy_(sliced_w2_lora_b, non_blocking=True)
+
+        # Pre-compute per-expert LoRA pointer arrays for CUTLASS grouped GEMM.
+        # Must be AFTER weight copies so pointers reference populated memory.
+        if USE_CUTLASS_MOE_LORA:
+            self._precompute_cutlass_lora_ptrs(index, num_experts)
+
+    def _create_cutlass_lora_scratch(self, lora_config: LoRAConfig):
+        """Pre-allocate SMALL scratch buffers for CUTLASS MoE LoRA.
+
+        Only rank-sized mid buffer + workspace. NO large buffers.
+        Memory per layer: ~2-4MB (rank-sized) + ~4MB (CUTLASS tmp)
+        """
+        E = self.base_layer.local_num_experts
+        rank = lora_config.max_lora_rank
+        max_tokens = self.base_layer.vllm_config.scheduler_config.max_num_batched_tokens
+        top_k = self.base_layer.top_k
+        max_padded = max_tokens * top_k + E * 15
+        dtype = lora_config.lora_dtype
+        device = self.device
+
+        per_expert_bytes = (8 * 3 + 24 * 4 + 12)
+        tmp_size = per_expert_bytes * E + 128 + 4 * 1024 * 1024
+
+        self._cutlass_lora_scratch = {
+            "lora_mid": torch.empty(max_padded, rank, dtype=dtype, device=device),
+            "s": torch.empty(0, dtype=torch.int32, device=device),
+            "tmp": torch.empty(tmp_size, dtype=torch.uint8, device=device),
+            "num_tokens_i64": torch.empty(E, dtype=torch.int64, device=device),
+            "num_tokens_per_expert": torch.empty(E, dtype=torch.int32, device=device),
+            # CSR offsets from moe_permute are int64, but C++ kernel needs int32
+            "expert_offsets_i32": torch.empty(E + 1, dtype=torch.int32, device=device),
+        }
+
+    def _precompute_cutlass_lora_ptrs(self, lora_index: int, num_experts: int):
+        """Pre-compute per-expert LoRA weight device pointers. One-time at load."""
+        if not hasattr(self, '_cutlass_lora_ptrs'):
+            self._cutlass_lora_ptrs = {}
+
+        def _expert_ptrs(stacked_tensor, lora_idx, E):
+            t = stacked_tensor[lora_idx]
+            elem_size = t.element_size()
+            base_ptr = t.data_ptr()
+            stride_e = t.stride(0) * elem_size
+            ptrs_cpu = torch.tensor(
+                [base_ptr + e * stride_e for e in range(E)],
+                dtype=torch.int64, device='cpu')
+            return ptrs_cpu.to(t.device, non_blocking=True)
+
+        E = num_experts
+        self._cutlass_lora_ptrs[lora_index] = {
+            "w13_a": _expert_ptrs(self.w13_lora_a_stacked[0], lora_index, E),
+            "w13_b": _expert_ptrs(self.w13_lora_b_stacked[0], lora_index, E),
+            "w2_a": _expert_ptrs(self.w2_lora_a_stacked[0], lora_index, E),
+            "w2_b": _expert_ptrs(self.w2_lora_b_stacked[0], lora_index, E),
+        }
+
+    def _get_cutlass_lora_kwargs(self, which: str) -> dict:
+        """Build the extra kwargs for add_lora_fused_moe CUTLASS path.
+
+        Args:
+            which: "w13" or "w2" — selects which pointer set to pass.
+
+        Returns empty dict if CUTLASS LoRA not available, causing fallback
+        to Triton path in add_lora_fused_moe().
+        """
+        if not USE_CUTLASS_MOE_LORA:
+            return {}
+        if not hasattr(self, '_cutlass_lora_ptrs') or not self._cutlass_lora_ptrs:
+            return {}
+        if not hasattr(self, '_cutlass_lora_scratch'):
+            return {}
+
+        # Get the fused_experts from the modular kernel
+        fused_experts = self.base_layer.quant_method.moe_mk.fused_experts
+        _csr = getattr(fused_experts, '_cutlass_csr', None)
+        if _csr is None or "x_packed" not in _csr:
+            return {}
+
+        active_idx = next(iter(self._cutlass_lora_ptrs))
+        ptrs = self._cutlass_lora_ptrs[active_idx]
+        return {
+            "cutlass_csr": _csr,
+            "cutlass_lora_ptrs": {
+                "lora_a": ptrs[f"{which}_a"],
+                "lora_b": ptrs[f"{which}_b"],
+            },
+            "cutlass_lora_scratch": self._cutlass_lora_scratch,
+        }
 
     def forward(self, *args, **kwargs):
         return self.base_layer.forward(*args, **kwargs)

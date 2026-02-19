@@ -28,6 +28,11 @@ def _has_cutlass_moe() -> bool:
 
 HAS_CUTLASS_MOE = _has_cutlass_moe()
 
+# Call counter for integration test observability.
+# Incremented inside cutlass_fused_moe_lora_csr() on each invocation.
+# Safe for CUDA graphs — Python int increment is not captured.
+_cutlass_moe_lora_csr_call_count: int = 0
+
 
 # ============================================================================
 # Core dispatch wrappers — ZERO allocations inside
@@ -54,6 +59,63 @@ def cutlass_moe_shrink_packed(
             y_packed, x_packed, expert_offsets_padded,
             num_tokens_per_expert, w_ptr, s, tmp
         )
+
+
+def cutlass_moe_expand_packed_add(
+    y_packed: torch.Tensor,              # [total_padded, d_out] — accumulated in-place
+    x_packed: torch.Tensor,              # [total_padded, d_in] input
+    expert_offsets_padded: torch.Tensor,  # [num_experts+1] int32
+    num_tokens_per_expert: torch.Tensor,  # [num_experts] int32
+    w_ptr: torch.Tensor,                  # [num_experts] int64
+    s: torch.Tensor,                      # pre-allocated empty int32 tensor
+    tmp: torch.Tensor,                    # pre-allocated workspace uint8
+    alpha: float = 1.0,                   # scale factor (host-side constant)
+) -> None:
+    """CUTLASS MoE expand with accumulate: y += alpha * (x @ W.T). No alloc."""
+    torch.ops._moe_C.dispatch_moe_expand_packed_add(
+        y_packed, x_packed, expert_offsets_padded,
+        num_tokens_per_expert, w_ptr, s, tmp, alpha
+    )
+
+
+def cutlass_fused_moe_lora_csr(
+    y_packed: torch.Tensor,                # [total_padded, d_out] — in-place += LoRA
+    x_packed: torch.Tensor,                # [total_padded, d_in] — expert-packed input
+    expert_first_token_offset: torch.Tensor,  # [E+1] int64 CSR from moe_permute
+    num_tokens_per_expert: torch.Tensor,      # [E] int32
+    lora_a_ptr_device: torch.Tensor,       # [E] int64 device ptrs
+    lora_b_ptr_device: torch.Tensor,       # [E] int64 device ptrs
+    lora_scale: float,                     # LoRA scaling factor
+    y_lora_mid: torch.Tensor,             # [max_padded, rank] scratch
+    s: torch.Tensor,                      # empty int32
+    tmp: torch.Tensor,                    # workspace uint8
+) -> None:
+    """CSR-based CUTLASS LoRA for MoE. y_packed += scale * (x @ A.T @ B.T).
+
+    Uses 2 CUTLASS grouped GEMMs:
+    1. shrink: y_lora_mid = x_packed @ LoRA_A.T
+    2. expand_add: y_packed += scale * (y_lora_mid @ LoRA_B.T)
+
+    CUDA Graph safe: ZERO allocations, ZERO .item(), ZERO H↔D copies.
+    """
+    global _cutlass_moe_lora_csr_call_count
+    _cutlass_moe_lora_csr_call_count += 1
+
+    # Step 1: shrink — y_lora_mid = x_packed @ LoRA_A.T
+    # No zero_() needed: CUTLASS shrink uses beta=0.0 epilogue which
+    # fully overwrites the output for all rows where M > 0.
+    # Padded rows (beyond num_tokens_per_expert) are never read by
+    # the subsequent expand_add (which also uses num_tokens_per_expert for M).
+    cutlass_moe_shrink_packed(
+        y_lora_mid, x_packed, expert_first_token_offset,
+        num_tokens_per_expert, lora_a_ptr_device, s, tmp
+    )
+    # Step 2: expand_add — accumulate directly into y_packed
+    cutlass_moe_expand_packed_add(
+        y_packed, y_lora_mid, expert_first_token_offset,
+        num_tokens_per_expert, lora_b_ptr_device, s, tmp,
+        alpha=lora_scale,
+    )
 
 
 def cutlass_moe_expand_packed(

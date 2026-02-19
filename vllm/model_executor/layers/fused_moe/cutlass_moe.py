@@ -70,6 +70,7 @@ def run_cutlass_moe_fp8(
     per_out_ch: bool,
     use_batched_format: bool,
     topk_weights: torch.Tensor | None,
+    csr_output_dict: dict | None = None,
 ):
     a1q = hidden_states
 
@@ -201,6 +202,12 @@ def run_cutlass_moe_fp8(
         ops.get_cutlass_moe_mm_problem_sizes_from_expert_offsets(
             expert_first_token_offset, problem_sizes1, problem_sizes2, N, K, swap_ab
         )
+        # Expose CSR + packed input for LoRA decorator to consume.
+        # These are references to the exact moe_permute outputs — no copy.
+        if csr_output_dict is not None:
+            csr_output_dict["x_packed"] = a1q
+            csr_output_dict["expert_first_token_offset"] = expert_first_token_offset
+
         expert_offsets = expert_first_token_offset[:-1]
 
     if not per_act_token and (expert_map is not None or use_batched_format):
@@ -347,6 +354,12 @@ class CutlassExpertsFp8Base(mk.FusedMoEPermuteExpertsUnpermute):
         )
 
         in_dtype = hidden_states.dtype
+
+        # Persist CSR state for LoRA decorator to consume.
+        # Dict is created once; references inside are updated each forward.
+        if not hasattr(self, '_cutlass_csr'):
+            self._cutlass_csr: dict = {}
+
         run_cutlass_moe_fp8(
             output,
             hidden_states,
@@ -372,6 +385,7 @@ class CutlassExpertsFp8Base(mk.FusedMoEPermuteExpertsUnpermute):
             self.per_out_ch_quant,
             use_batched_format,
             topk_weights,
+            csr_output_dict=self._cutlass_csr,
         )
 
 

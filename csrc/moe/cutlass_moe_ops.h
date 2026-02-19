@@ -31,3 +31,15 @@ void dispatch_moe_expand_packed(torch::Tensor y_packed,
                                 torch::Tensor w_ptr,
                                 torch::Tensor s,
                                 torch::Tensor tmp);
+
+// MoE Expand Packed Add: y_packed += alpha * (x_packed @ W.T)
+// Accumulates into y_packed in-place with configurable scale (beta=1.0).
+// Used by LoRA to avoid allocating a large output scratch buffer.
+void dispatch_moe_expand_packed_add(torch::Tensor y_packed,
+                                    torch::Tensor x_packed,
+                                    torch::Tensor expert_offsets_padded,
+                                    torch::Tensor num_tokens_per_expert,
+                                    torch::Tensor w_ptr,
+                                    torch::Tensor s,
+                                    torch::Tensor tmp,
+                                    double alpha);

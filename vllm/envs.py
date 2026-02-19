@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     ] = "relax"
     VLLM_USE_FUSED_MOE_GROUPED_TOPK: bool = True
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = False
+    VLLM_USE_CUTLASS_MOE_LORA: bool = False
     VLLM_USE_FLASHINFER_MOE_FP16: bool = False
     VLLM_USE_FLASHINFER_MOE_FP8: bool = False
     VLLM_USE_FLASHINFER_MOE_FP4: bool = False
@@ -1240,6 +1241,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).
     "VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER": lambda: bool(
         int(os.getenv("VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER", "0"))
+    ),
+    # Enable CUTLASS CSR-based grouped GEMM for MoE LoRA accumulation.
+    # Only applies when the base MoE backend is CUTLASS (FP8/W4A8).
+    # Requires SM90+ build with ENABLE_MOE_CUTLASS_SM90.
+    "VLLM_USE_CUTLASS_MOE_LORA": lambda: bool(
+        int(os.getenv("VLLM_USE_CUTLASS_MOE_LORA", "0"))
     ),
     # Allow use of FlashInfer BF16 MoE kernels for fused moe ops.
     "VLLM_USE_FLASHINFER_MOE_FP16": lambda: bool(

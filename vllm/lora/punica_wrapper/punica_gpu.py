@@ -29,8 +29,10 @@ from vllm import _custom_ops as ops
 
 from .punica_base import PunicaWrapperBase
 
+from vllm import envs
 USE_CUTLASS_LORA = True
 USE_BGMV_LORA = True
+USE_CUTLASS_MOE_LORA: bool = envs.VLLM_USE_CUTLASS_MOE_LORA
 SMALL_BATCH_THRESHOLD = 64
 # PREFILL_THRESHOLD = 1600
 
@@ -728,10 +730,63 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         fully_sharded: bool = False,
         offset: int = 0,
         token_lora_mapping: torch.Tensor | None = None,
+        # CUTLASS MoE LoRA CSR kwargs (optional — passed from decorator)
+        cutlass_csr: dict | None = None,
+        cutlass_lora_ptrs: dict | None = None,
+        cutlass_lora_scratch: dict | None = None,
     ):
         """
         Performs a fused forward computation for LoRA of Mixture-of-Experts (MoE) layer.
         """
+        # ----------------------------------------------------------
+        # CUTLASS MoE LoRA fast path: CSR-based grouped GEMM
+        # Activated when base MoE backend is CUTLASS and CSR data available
+        # ----------------------------------------------------------
+        if (USE_CUTLASS_MOE_LORA
+                and cutlass_csr is not None
+                and cutlass_lora_ptrs is not None
+                and cutlass_lora_scratch is not None
+                and "x_packed" in cutlass_csr
+                and "expert_first_token_offset" in cutlass_csr):
+            from vllm.lora.ops.cuda_ops.moe_cutlass_ops import (
+                cutlass_fused_moe_lora_csr,
+            )
+            assert "lora_a" in cutlass_lora_ptrs, (
+                "Expected 'lora_a' key in cutlass_lora_ptrs")
+            assert "lora_b" in cutlass_lora_ptrs, (
+                "Expected 'lora_b' key in cutlass_lora_ptrs")
+
+            lora_a_ptrs = cutlass_lora_ptrs["lora_a"]
+            lora_b_ptrs = cutlass_lora_ptrs["lora_b"]
+            E = lora_a_ptrs.size(0)  # num experts
+            offsets = cutlass_csr["expert_first_token_offset"]
+            scratch = cutlass_lora_scratch
+
+            # CSR offsets from moe_permute are int64; C++ kernel needs int32.
+            # Convert offsets and derive num_tokens_per_expert, all GPU-only.
+            scratch["expert_offsets_i32"].copy_(offsets[:E + 1])
+            torch.diff(scratch["expert_offsets_i32"][:E + 1],
+                       out=scratch["num_tokens_per_expert"])
+
+            # lora_scale=1.0 is correct: vLLM's optimize() pre-merges
+            # alpha/rank into lora_b weights before set_lora() is called.
+            cutlass_fused_moe_lora_csr(
+                y_packed=y,
+                x_packed=cutlass_csr["x_packed"],
+                expert_first_token_offset=scratch["expert_offsets_i32"],
+                num_tokens_per_expert=scratch["num_tokens_per_expert"],
+                lora_a_ptr_device=lora_a_ptrs,
+                lora_b_ptr_device=lora_b_ptrs,
+                lora_scale=1.0,
+                y_lora_mid=scratch["lora_mid"],
+                s=scratch["s"],
+                tmp=scratch["tmp"],
+            )
+            return
+
+        # ----------------------------------------------------------
+        # Triton LoRA path (original)
+        # ----------------------------------------------------------
         (
             token_lora_mapping_meta,
             _,

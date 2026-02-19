@@ -146,6 +146,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "Tensor expert_offsets_padded, Tensor num_tokens_per_expert, "
       "Tensor w_ptr, Tensor s, Tensor tmp) -> ()");
   m.impl("dispatch_moe_expand_packed", torch::kCUDA, &dispatch_moe_expand_packed);
+
+  m.def(
+      "dispatch_moe_expand_packed_add(Tensor! y_packed, Tensor x_packed, "
+      "Tensor expert_offsets_padded, Tensor num_tokens_per_expert, "
+      "Tensor w_ptr, Tensor s, Tensor tmp, float alpha) -> ()");
+  m.impl("dispatch_moe_expand_packed_add", torch::kCUDA, &dispatch_moe_expand_packed_add);
 #endif
 }
 
