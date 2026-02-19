@@ -304,6 +304,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
                 w2=layer.w2_weight,
             )
 
+            # Step 6: Auto-init CUTLASS MoE buffers if flag is set
+            if hasattr(layer, '_maybe_init_cutlass_moe_from_weights'):
+                layer._maybe_init_cutlass_moe_from_weights()
+
     def apply(
         self,
         layer: "FusedMoE",  # type: ignore[name-defined] # noqa: F821

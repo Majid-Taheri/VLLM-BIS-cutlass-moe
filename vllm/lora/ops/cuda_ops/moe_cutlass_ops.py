@@ -8,11 +8,12 @@ All scratch tensors are pre-allocated in CutlassMoEMeta and passed in.
 import torch
 from typing import List
 
-# NVTX for profiling visibility in nsys
+# NVTX for profiling visibility in Nsight Systems
 try:
-    from torch.cuda import nvtx
+    import nvtx
     _nvtx_available = True
 except ImportError:
+    nvtx = None
     _nvtx_available = False
 
 
@@ -41,15 +42,18 @@ def cutlass_moe_shrink_packed(
     s: torch.Tensor,                      # pre-allocated empty int32 tensor
     tmp: torch.Tensor,                    # pre-allocated workspace uint8
 ) -> None:
-    """CUTLASS MoE shrink grouped GEMM. No allocations inside."""
+    """CUTLASS MoE shrink grouped GEMM (W2 down_proj). No allocations inside."""
     if _nvtx_available:
-        nvtx.range_push("cutlass_moe_shrink_packed")
-    torch.ops._moe_C.dispatch_moe_shrink_packed(
-        y_packed, x_packed, expert_offsets_padded,
-        num_tokens_per_expert, w_ptr, s, tmp
-    )
-    if _nvtx_available:
-        nvtx.range_pop()
+        with nvtx.annotate("cutlass_moe_shrink", color="red"):
+            torch.ops._moe_C.dispatch_moe_shrink_packed(
+                y_packed, x_packed, expert_offsets_padded,
+                num_tokens_per_expert, w_ptr, s, tmp
+            )
+    else:
+        torch.ops._moe_C.dispatch_moe_shrink_packed(
+            y_packed, x_packed, expert_offsets_padded,
+            num_tokens_per_expert, w_ptr, s, tmp
+        )
 
 
 def cutlass_moe_expand_packed(
@@ -61,15 +65,18 @@ def cutlass_moe_expand_packed(
     s: torch.Tensor,
     tmp: torch.Tensor,
 ) -> None:
-    """CUTLASS MoE expand grouped GEMM. No allocations inside."""
+    """CUTLASS MoE expand grouped GEMM (W13 gate_up_proj). No allocations inside."""
     if _nvtx_available:
-        nvtx.range_push("cutlass_moe_expand_packed")
-    torch.ops._moe_C.dispatch_moe_expand_packed(
-        y_packed, x_packed, expert_offsets_padded,
-        num_tokens_per_expert, w_ptr, s, tmp
-    )
-    if _nvtx_available:
-        nvtx.range_pop()
+        with nvtx.annotate("cutlass_moe_expand", color="blue"):
+            torch.ops._moe_C.dispatch_moe_expand_packed(
+                y_packed, x_packed, expert_offsets_padded,
+                num_tokens_per_expert, w_ptr, s, tmp
+            )
+    else:
+        torch.ops._moe_C.dispatch_moe_expand_packed(
+            y_packed, x_packed, expert_offsets_padded,
+            num_tokens_per_expert, w_ptr, s, tmp
+        )
 
 
 # ============================================================================
@@ -120,8 +127,6 @@ def cutlass_moe_forward(
     CUDA Graph safe: ALL buffers are pre-allocated and passed in.
     ZERO tensor allocations inside this function.
     """
-    if _nvtx_available:
-        nvtx.range_push("cutlass_moe_forward")
     num_tokens = x.shape[0]
     top_k = topk_ids.shape[1]
 
@@ -153,8 +158,6 @@ def cutlass_moe_forward(
     y.index_add_(0, sorted_token_ids[:total_pairs].long(),
                  y_packed[:total_pairs])
 
-    if _nvtx_available:
-        nvtx.range_pop()
     return y
 
 
@@ -191,9 +194,6 @@ def cutlass_moe_lora_forward(
     - All buffers pre-allocated in CutlassMoEMeta
     - All ops on current CUDA stream
     """
-    if _nvtx_available:
-        nvtx.range_push("cutlass_moe_lora_forward")
-
     # Step 1: LoRA shrink — y_lora_mid = x_packed @ LoRA_A.T
     y_lora_mid.zero_()
     cutlass_moe_shrink_packed(
@@ -217,5 +217,3 @@ def cutlass_moe_lora_forward(
     # Step 4: Accumulate — y_packed += y_lora_out (alpha=1.0 is constant, graph-safe)
     torch.add(y_packed, y_lora_out, alpha=1.0, out=y_packed)
 
-    if _nvtx_available:
-        nvtx.range_pop()

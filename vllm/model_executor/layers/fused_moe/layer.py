@@ -670,6 +670,11 @@ class FusedMoE(CustomOp):
     # This is called after all weight loading and post-processing, so it
     # should be safe to swap out the quant_method.
     def maybe_init_modular_kernel(self) -> None:
+        # ---- Step 6: Auto-init CUTLASS MoE buffers from loaded weights ----
+        # Must run before the early return below, so it activates for all
+        # quant methods (including those with supports_internal_mk=True).
+        self._maybe_init_cutlass_moe_from_weights()
+
         # NOTE(rob): WIP refactor. For quant methods that own the MK
         # we create the MK during process_weights_after_loading.
         if self.quant_method.supports_internal_mk or self.quant_method.is_monolithic:
@@ -689,6 +694,69 @@ class FusedMoE(CustomOp):
             self.quant_method = FusedMoEModularMethod.make(
                 self, self.quant_method, prepare_finalize, self.shared_experts
             )
+
+    def _maybe_init_cutlass_moe_from_weights(self) -> None:
+        """Auto-initialize CUTLASS MoE buffers from loaded w13/w2 weights.
+
+        Called after all weight loading + post-processing is complete.
+        Extracts per-expert weight slices from the stacked weight tensors
+        and passes them to init_cutlass_moe_buffers().
+
+        Only activates when USE_CUTLASS_MOE_FP16=True, weights are
+        FP16/BF16, and expert weights are available.
+        """
+        if not USE_CUTLASS_MOE_FP16:
+            return
+        if self._cutlass_moe_initialized:
+            return
+
+        # Check that w13_weight and w2_weight exist and are the right dtype
+        w13 = getattr(self, "w13_weight", None)
+        w2 = getattr(self, "w2_weight", None)
+        if w13 is None or w2 is None:
+            logger.info(
+                "CUTLASS MoE: w13_weight or w2_weight not found on %s, skipping",
+                self.layer_name,
+            )
+            return
+
+        # Only FP16/BF16 unquantized weights are supported
+        if w13.dtype not in (torch.float16, torch.bfloat16):
+            logger.info(
+                "CUTLASS MoE: w13_weight dtype %s not supported (need fp16/bf16), "
+                "skipping %s",
+                w13.dtype,
+                self.layer_name,
+            )
+            return
+
+        # w13_weight shape: [E, 2*intermediate_size_per_partition, hidden_size]
+        # w2_weight shape:  [E, hidden_size, intermediate_size_per_partition]
+        E = w13.shape[0]
+        if E != self.local_num_experts:
+            logger.info(
+                "CUTLASS MoE: E mismatch %d vs %d, skipping %s",
+                E, self.local_num_experts, self.layer_name,
+            )
+            return
+
+        # Extract per-expert weight slices as a list of contiguous tensors
+        # w13[e] is [2*inter, hidden], w2[e] is [hidden, inter]
+        w13_list = [w13.data[e].contiguous() for e in range(E)]
+        w2_list = [w2.data[e].contiguous() for e in range(E)]
+
+        # Determine max_tokens from scheduler config
+        try:
+            max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        except (AttributeError, TypeError):
+            max_tokens = 2048  # safe default
+
+        self.init_cutlass_moe_buffers(
+            max_tokens=max_tokens,
+            w13_weights=w13_list,
+            w2_weights=w2_list,
+            device=w13.device,
+        )
 
     @property
     def shared_experts(self) -> torch.nn.Module | None:
@@ -1867,11 +1935,21 @@ class FusedMoE(CustomOp):
 
         Uses vLLM's ops.moe_align_block_size GPU kernel for routing,
         then CUTLASS SM90 Grouped GEMM for the expert computation.
+
+        NVTX ranges for Nsight Systems profiling:
+        - "cutlass_moe_forward" (outer)
+        - "cutlass_moe_pack" (token packing overhead)
+        - "cutlass_moe_expand" (W13 GEMM — blue in wrapper)
+        - "cutlass_moe_activation" (SiLU gate*up)
+        - "cutlass_moe_shrink" (W2 GEMM — red in wrapper)
+        - "cutlass_moe_scatter" (scale + scatter-add)
         """
         from vllm import _custom_ops as ops
         from vllm.lora.ops.cuda_ops.moe_cutlass_ops import (
             cutlass_moe_shrink_packed,
             cutlass_moe_expand_packed,
+            _nvtx_available as _nvtx_ok,
+            nvtx as _nvtx,
         )
 
         w13 = self._cutlass_moe_w13_meta
