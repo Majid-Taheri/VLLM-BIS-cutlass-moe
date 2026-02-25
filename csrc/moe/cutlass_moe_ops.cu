@@ -168,6 +168,71 @@ __global__ void precompute_moe_gemm_args(
 }
 
 // ============================================================================
+// Cached hardware info — queried once, reused for all GEMM launches.
+// This avoids calling cudaGetDevice() in the hot path, which is a
+// host-side CUDA runtime API call that can interfere with CUDA graph
+// capture/replay.
+// ============================================================================
+static cutlass::KernelHardwareInfo g_hw_info;
+static bool g_hw_info_initialized = false;
+
+static void ensure_hw_info() {
+  if (!g_hw_info_initialized) {
+    cudaGetDevice(&g_hw_info.device_id);
+    g_hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
+        g_hw_info.device_id);
+    g_hw_info_initialized = true;
+  }
+}
+
+// ============================================================================
+// Per-workspace persistent GEMM state for CUDA graph safety.
+//
+// Problem: gemm.initialize() calls cudaMemcpyAsync from a HOST address
+// (&arguments/&params) to DEVICE workspace. During CUDA graph capture,
+// this memcpy is recorded with the HOST source address. On replay, the
+// memcpy re-reads from that same host address.
+//
+// If we use a single `static thread_local` Arguments buffer, ALL layers
+// in the same piecewise CUDA graph share that buffer. During capture,
+// layer N's initialize() overwrites layer N-1's data. On replay, ALL
+// layers' memcpies read the LAST layer's data → stale arguments → crash.
+//
+// Fix: maintain per-workspace persistent buffers keyed by the workspace
+// (tmp) device pointer. Each layer has its own tmp tensor with a unique
+// and stable data_ptr, so each layer gets its own persistent Arguments.
+// The host addresses remain valid across capture and all replays.
+// ============================================================================
+#include <unordered_map>
+#include <memory>
+#include <mutex>
+
+template <typename GemmConfig>
+struct PersistentGemmState {
+  typename GemmConfig::Gemm::Arguments arguments;
+  typename GemmConfig::Gemm gemm;
+  bool initialized = false;  // Whether initialize() has been called
+};
+
+template <typename GemmConfig>
+static PersistentGemmState<GemmConfig>& get_persistent_state(void* workspace_key) {
+  // Map from workspace base pointer to persistent state.
+  // Each layer's tmp tensor has a unique data_ptr that's stable across
+  // CUDA graph capture and replay.
+  static std::mutex mu;
+  static std::unordered_map<void*, std::unique_ptr<PersistentGemmState<GemmConfig>>> states;
+
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = states.find(workspace_key);
+  if (it == states.end()) {
+    auto [inserted_it, _] = states.emplace(
+        workspace_key, std::make_unique<PersistentGemmState<GemmConfig>>());
+    return *inserted_it->second;
+  }
+  return *it->second;
+}
+
+// ============================================================================
 // run_moe_packed_kernel: core CUTLASS Grouped GEMM launch
 //
 // Template on GemmConfig (shrink vs expand) and DType (fp16 vs bf16).
@@ -199,6 +264,10 @@ bool run_moe_packed_kernel(
 
   if (num_experts == 0) return true;
 
+  // Save original pointer before carving — used as unique key for
+  // per-workspace persistent GEMM state (CUDA graph safety).
+  void *workspace_key = tmp_d;
+
   // ---- Carve arrays from pre-allocated tmp buffer ----
   // Layout: ptr_Y | ptr_X | ptr_W | stride_X | stride_W | stride_C | stride_Y | problems | workspace
   auto ptr_Y = alloc_from_buf<cutlass_t *>(&tmp_d, num_experts);
@@ -224,40 +293,68 @@ bool run_moe_packed_kernel(
           num_tokens_per_expert,
           d_in, d_out, num_experts);
 
-  cudaError_t precompute_err = cudaGetLastError();
-  if (precompute_err != cudaSuccess) return false;
+  // NOTE: Do NOT call cudaGetLastError() here — it's a host-side
+  // non-stream-ordered call that interferes with CUDA graph capture.
+  // Errors will be caught by the subsequent CUTLASS operations.
 
   // ---- CUTLASS Grouped GEMM ----
-  cutlass::KernelHardwareInfo hw_info;
-  cudaGetDevice(&hw_info.device_id);
-  hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
-      hw_info.device_id);
+  // Use cached hardware info — no host-side CUDA API calls in hot path.
+  ensure_hw_info();
 
-  typename Gemm::Arguments arguments{
+  // CUDA Graph compatibility: gemm.initialize() copies the Arguments struct
+  // from host to device via cudaMemcpyAsync. During graph capture, this
+  // memcpy is recorded with the HOST ADDRESS of the source data. On replay,
+  // the memcpy re-reads from that same host address.
+  //
+  // We use per-workspace persistent buffers so each layer in the model
+  // gets its own Arguments/Gemm objects with unique, stable host addresses.
+  // The workspace_key (original tmp_d pointer) is unique per layer because
+  // each layer has its own pre-allocated tmp tensor.
+  //
+  // This avoids the bug where a single static thread_local buffer is shared
+  // across all layers in a piecewise CUDA graph — during capture, layer N's
+  // initialize() would overwrite layer N-1's data, and on replay ALL layers'
+  // memcpies would read the LAST layer's stale data → crash.
+  auto& state = get_persistent_state<GemmConfig>(workspace_key);
+  state.arguments = typename Gemm::Arguments{
     cutlass::gemm::GemmUniversalMode::kGrouped,
     {num_experts, all_problems, nullptr},
     {(const cutlass_t **)ptr_X, s_X, (const cutlass_t **)ptr_W, s_W},
     {{alpha, beta}, (const cutlass_t **)ptr_Y, s_C, ptr_Y, s_Y},
-    hw_info
+    g_hw_info
   };
 
-  Gemm gemm;
-  if (gemm.can_implement(arguments) != cutlass::Status::kSuccess) {
-    return false;
+  // CUDA Graph safety: gemm.initialize() internally does host→device
+  // cudaMemcpyAsync operations (TMA descriptor setup, workspace init).
+  // These memcpies read from HOST addresses that may be on the stack
+  // inside CUTLASS. During graph capture, these host addresses get baked
+  // into the graph. On replay, the stack frames are gone → stale reads → crash.
+  //
+  // Fix: Call initialize() ONLY ONCE per workspace (during eager warmup,
+  // before CUDA graph capture starts). On subsequent calls (including
+  // during graph capture and replay), skip initialize() and only call run().
+  //
+  // This works because:
+  // 1. The Params struct stored inside gemm.params_ contains DEVICE pointers
+  //    to our ptr/stride/problem arrays in the tmp workspace buffer.
+  // 2. These device addresses DON'T change between invocations (same tmp buffer).
+  // 3. The CONTENTS of these device arrays are filled by precompute_moe_gemm_args
+  //    GPU kernel, which runs every time and updates the data for the current batch.
+  // 4. The kernel launch (run()) just reads from device memory — no host reads.
+  //
+  // So initialize() sets up the device addresses once, and run() uses them
+  // with whatever data the GPU kernel put there.
+  if (!state.initialized) {
+    if (state.gemm.can_implement(state.arguments) != cutlass::Status::kSuccess) {
+      return false;
+    }
+    if (state.gemm.initialize(state.arguments, workspace, stream) != cutlass::Status::kSuccess) {
+      return false;
+    }
+    state.initialized = true;
   }
 
-  // Workspace is persistent (carved from tmp). We check size fits.
-  // The caller must ensure tmp is large enough:
-  //   required = header_arrays + Gemm::get_workspace_size(arguments)
-  size_t ws_needed = Gemm::get_workspace_size(arguments);
-  // workspace pointer is already positioned past the header arrays.
-  // If ws_needed > remaining tmp, this will fail at initialize().
-
-  if (gemm.initialize(arguments, workspace, stream) != cutlass::Status::kSuccess) {
-    return false;
-  }
-
-  if (gemm.run(stream) != cutlass::Status::kSuccess) {
+  if (state.gemm.run(stream) != cutlass::Status::kSuccess) {
     return false;
   }
 

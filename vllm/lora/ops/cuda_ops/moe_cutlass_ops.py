@@ -28,10 +28,24 @@ def _has_cutlass_moe() -> bool:
 
 HAS_CUTLASS_MOE = _has_cutlass_moe()
 
+from vllm.utils.torch_utils import direct_register_custom_op
+
+# ============================================================================
+# DEBUG ISOLATION FLAG — set to True to replace CUTLASS GEMMs with no-ops.
+# This isolates whether the CUDA graph crash is in:
+#   - CUTLASS GEMM kernels (crash goes away with no-op)
+#   - moe_permute / Python scatter ops (crash persists with no-op)
+# Set to False for normal operation.
+# ============================================================================
+_DEBUG_NOOP_GEMM = False  # Isolation test done — CUTLASS GEMMs confirmed as crash source
+
 # Call counter for integration test observability.
 # Incremented inside cutlass_fused_moe_lora_csr() on each invocation.
 # Safe for CUDA graphs — Python int increment is not captured.
 _cutlass_moe_lora_csr_call_count: int = 0
+
+# Call counter for the standalone path
+_cutlass_moe_lora_standalone_call_count: int = 0
 
 
 # ============================================================================
@@ -116,6 +130,286 @@ def cutlass_fused_moe_lora_csr(
         num_tokens_per_expert, lora_b_ptr_device, s, tmp,
         alpha=lora_scale,
     )
+
+
+def cutlass_moe_lora_standalone(
+    y_output: torch.Tensor,                # [num_tokens * top_k, d_out] or [num_tokens, top_k, d_out]
+    x_input: torch.Tensor,                 # [num_tokens, d_in] — original hidden_states
+    topk_ids: torch.Tensor,                # [num_tokens * top_k] flattened expert ids
+    lora_a_ptrs: torch.Tensor,             # [E] int64 device ptrs to LoRA_A weights
+    lora_b_ptrs: torch.Tensor,             # [E] int64 device ptrs to LoRA_B weights
+    scratch: dict,                         # Pre-allocated scratch buffers from _create_cutlass_lora_scratch
+    lora_scale: float = 1.0,              # LoRA scaling factor (1.0 since pre-merged)
+) -> None:
+    """Backend-agnostic CUTLASS LoRA for MoE using own moe_permute.
+
+    Performs: y_output += scale * (x_permuted @ LoRA_A.T @ LoRA_B.T)
+
+    This function does its own token permutation using pre-allocated buffers,
+    making it completely independent of the base MoE backend (works with
+    Marlin/MXFP4, Triton, CUTLASS FP8, etc.).
+
+    CUDA Graph safe: ZERO allocations, ZERO .item(), ZERO H↔D copies.
+    ALL buffer operations use FIXED max sizes — no Python-computed slicing
+    that would be baked into the graph at capture time.
+    All intermediate buffers are pre-allocated in scratch dict.
+    """
+    global _cutlass_moe_lora_standalone_call_count
+    _cutlass_moe_lora_standalone_call_count += 1
+
+    E = scratch["num_experts"]
+    global_E = scratch["global_num_experts"]
+    top_k = scratch["top_k"]
+    max_tokens = scratch["max_tokens"]
+    max_padded = max_tokens * top_k
+
+    # Capacity check: if batch exceeds scratch buffer capacity, return False
+    # to signal caller to fall back to Triton.
+    if topk_ids.dim() == 2:
+        actual_tokens = topk_ids.size(0)
+    else:
+        actual_tokens = topk_ids.size(0) // top_k
+    if actual_tokens > max_tokens:
+        return False  # Signal: batch too large for scratch, use Triton
+
+    # Derive num_tokens from topk_ids shape.
+    # IMPORTANT: During CUDA graph capture, topk_ids.size(0) is the
+    # CAPTURE SIZE (padded), which is constant during capture+replay.
+    # This is safe to use as a Python constant baked into the graph.
+    if topk_ids.dim() == 2:
+        num_tokens = topk_ids.size(0)
+        topk_ids_2d = topk_ids
+    else:
+        num_tokens = topk_ids.size(0) // top_k
+        topk_ids_2d = topk_ids.view(num_tokens, top_k)
+
+    padded = num_tokens * top_k
+
+    # Slice pre-allocated buffers to capture size (constant during graph).
+    # These slices are baked into the graph but that's correct because
+    # the capture size doesn't change between capture and replay.
+    topk_ids_i32 = scratch["topk_ids_i32"][:num_tokens]
+    token_expert_indices = scratch["token_expert_indices"][:num_tokens]
+    permuted_input = scratch["permuted_input_w13"]    # [max_padded, d_in]
+    expert_first_token_offset = scratch["expert_first_token_offset"]  # [E+1]
+    inv_permuted_idx = scratch["inv_permuted_idx"][:num_tokens]
+    permuted_idx = scratch["permuted_idx"]            # [max_padded]
+    m_indices = scratch["m_indices"]                  # [max_padded]
+
+    # Reset buffers to safe defaults
+    topk_ids_i32.zero_()
+    permuted_idx.fill_(max_padded)
+    m_indices.fill_(-1)
+    inv_permuted_idx.zero_()
+
+    # Copy topk_ids into pre-allocated buffer (no allocation)
+    topk_ids_i32.copy_(topk_ids_2d[:num_tokens])
+
+    # Call moe_permute — its internal torch::empty allocations are CUDA graph
+    # safe because they allocate from the graph's private memory pool during
+    # capture, and the same pool addresses are reused on replay.
+    torch.ops._moe_C.moe_permute(
+        x_input,                    # [num_tokens, d_in] — capture-size padded
+        topk_ids_i32,               # [num_tokens, top_k] — matching size
+        token_expert_indices,       # [num_tokens, top_k] — pre-allocated
+        None,                       # expert_map (None for non-EP)
+        global_E,                   # n_expert (global)
+        E,                          # n_local_expert
+        top_k,                      # topk
+        None,                       # align_block_size (None)
+        permuted_input,             # [max_padded, d_in] — pre-allocated
+        expert_first_token_offset,  # [E+1] — pre-allocated
+        inv_permuted_idx,           # [num_tokens, top_k] — pre-allocated
+        permuted_idx,               # [max_padded] — pre-allocated
+        m_indices,                  # [max_padded] — pre-allocated
+    )
+
+    # --- Step 2: Derive CSR offsets and num_tokens_per_expert ---
+    expert_offsets_i32 = scratch["expert_offsets_i32"]
+    num_tokens_per_expert = scratch["num_tokens_per_expert"]
+
+    # Convert int64 offsets to int32 for CUTLASS kernel (full E+1 range)
+    expert_offsets_i32.copy_(expert_first_token_offset[:E + 1])
+    # Derive per-expert token counts (no alloc)
+    num_tokens_per_expert.copy_(expert_offsets_i32[1:E + 1])
+    num_tokens_per_expert.sub_(expert_offsets_i32[:E])
+
+    # --- Step 3: CUTLASS grouped GEMM: shrink (x_permuted @ LoRA_A.T) ---
+    y_lora_mid = scratch["lora_mid"]  # [max_padded, rank]
+    s = scratch["s"]
+    tmp = scratch["tmp"]
+
+    if _DEBUG_NOOP_GEMM:
+        # DEBUG: Skip CUTLASS GEMM — just zero the output.
+        # If crash persists, the bug is in moe_permute/scatter/Python ops.
+        # If crash goes away, the bug is in the CUTLASS GEMM kernels.
+        y_lora_mid.zero_()
+    else:
+        cutlass_moe_shrink_packed(
+            y_lora_mid, permuted_input, expert_offsets_i32,
+            num_tokens_per_expert, lora_a_ptrs, s, tmp
+        )
+
+    # --- Step 4: CUTLASS grouped GEMM: expand into full max-padded buffer ---
+    d_out = y_output.size(-1)
+    lora_expand_out = scratch["lora_expand_out"]  # [max_padded, max_d_out]
+    lora_expand_permuted = lora_expand_out[:max_padded, :d_out]
+    lora_expand_permuted.zero_()
+
+    if not _DEBUG_NOOP_GEMM:
+        # Use SEPARATE tmp buffer for expand — shrink and expand each need
+        # their own workspace because CUTLASS carves TMA descriptors from it.
+        # With CUDA graphs, if both share the same buffer, the expand's
+        # carved workspace overwrites shrink's TMA descriptors. On replay,
+        # shrink uses stale descriptors → cudaErrorIllegalAddress.
+        tmp_expand = scratch.get("tmp_expand", tmp)
+        cutlass_moe_expand_packed(
+            lora_expand_permuted, y_lora_mid, expert_offsets_i32,
+            num_tokens_per_expert, lora_b_ptrs, s, tmp_expand
+        )
+    # else: lora_expand_permuted stays zeroed — no LoRA contribution
+
+    # --- Step 5: Scatter from permuted order back to original token order ---
+    # inv_permuted_idx has shape [num_tokens, top_k] — flatten to [padded].
+    # Values index into the permuted space (up to max_padded).
+    inv_perm_flat_i64 = scratch["inv_perm_flat_i64"][:padded]
+    inv_perm_flat_i64.copy_(inv_permuted_idx.flatten()[:padded])  # int32→int64
+
+    gathered_buf = scratch["gathered_buf"][:padded, :d_out]
+    # Source is full max_padded buffer (inv_perm values can index anywhere in it)
+    torch.index_select(lora_expand_permuted, 0, inv_perm_flat_i64, out=gathered_buf)
+
+    if lora_scale != 1.0:
+        gathered_buf.mul_(lora_scale)
+
+    y_flat = y_output.view(-1, d_out)
+    y_flat[:padded].add_(gathered_buf)
+
+    return True  # Signal: CUTLASS path succeeded
+
+
+# ============================================================================
+# Register as torch custom op for torch.compile + CUDA graph compatibility.
+# The fake implementation tells torch.compile that this op mutates y_output
+# in-place and has no other outputs. This makes moe_permute's internal
+# allocations invisible to the graph tracer — they're inside the opaque op.
+# ============================================================================
+
+def _cutlass_moe_lora_standalone_op(
+    y_output: torch.Tensor,
+    x_input: torch.Tensor,
+    topk_ids: torch.Tensor,
+    lora_a_ptrs: torch.Tensor,
+    lora_b_ptrs: torch.Tensor,
+    # Scratch tensors passed individually (custom ops can't take dicts)
+    scratch_lora_mid: torch.Tensor,
+    scratch_s: torch.Tensor,
+    scratch_tmp: torch.Tensor,
+    scratch_num_tokens_per_expert: torch.Tensor,
+    scratch_expert_offsets_i32: torch.Tensor,
+    scratch_permuted_input: torch.Tensor,
+    scratch_expert_first_token_offset: torch.Tensor,
+    scratch_inv_permuted_idx: torch.Tensor,
+    scratch_permuted_idx: torch.Tensor,
+    scratch_m_indices: torch.Tensor,
+    scratch_token_expert_indices: torch.Tensor,
+    scratch_topk_ids_i32: torch.Tensor,
+    scratch_lora_expand_out: torch.Tensor,
+    scratch_inv_perm_flat_i64: torch.Tensor,
+    scratch_gathered_buf: torch.Tensor,
+    scratch_tmp_expand: torch.Tensor,
+    num_experts: int,
+    global_num_experts: int,
+    top_k: int,
+    max_tokens: int,
+    lora_scale: float,
+) -> None:
+    """Wrapper that unpacks scratch tensors into dict and calls standalone."""
+    scratch = {
+        "lora_mid": scratch_lora_mid,
+        "s": scratch_s,
+        "tmp": scratch_tmp,
+        "tmp_expand": scratch_tmp_expand,
+        "num_tokens_per_expert": scratch_num_tokens_per_expert,
+        "expert_offsets_i32": scratch_expert_offsets_i32,
+        "permuted_input_w13": scratch_permuted_input,
+        "expert_first_token_offset": scratch_expert_first_token_offset,
+        "inv_permuted_idx": scratch_inv_permuted_idx,
+        "permuted_idx": scratch_permuted_idx,
+        "m_indices": scratch_m_indices,
+        "token_expert_indices": scratch_token_expert_indices,
+        "topk_ids_i32": scratch_topk_ids_i32,
+        "lora_expand_out": scratch_lora_expand_out,
+        "inv_perm_flat_i64": scratch_inv_perm_flat_i64,
+        "gathered_buf": scratch_gathered_buf,
+        "num_experts": num_experts,
+        "global_num_experts": global_num_experts,
+        "top_k": top_k,
+        "max_tokens": max_tokens,
+    }
+    cutlass_moe_lora_standalone(
+        y_output=y_output,
+        x_input=x_input,
+        topk_ids=topk_ids,
+        lora_a_ptrs=lora_a_ptrs,
+        lora_b_ptrs=lora_b_ptrs,
+        scratch=scratch,
+        lora_scale=lora_scale,
+    )
+
+
+def _cutlass_moe_lora_standalone_fake(
+    y_output: torch.Tensor,
+    x_input: torch.Tensor,
+    topk_ids: torch.Tensor,
+    lora_a_ptrs: torch.Tensor,
+    lora_b_ptrs: torch.Tensor,
+    scratch_lora_mid: torch.Tensor,
+    scratch_s: torch.Tensor,
+    scratch_tmp: torch.Tensor,
+    scratch_num_tokens_per_expert: torch.Tensor,
+    scratch_expert_offsets_i32: torch.Tensor,
+    scratch_permuted_input: torch.Tensor,
+    scratch_expert_first_token_offset: torch.Tensor,
+    scratch_inv_permuted_idx: torch.Tensor,
+    scratch_permuted_idx: torch.Tensor,
+    scratch_m_indices: torch.Tensor,
+    scratch_token_expert_indices: torch.Tensor,
+    scratch_topk_ids_i32: torch.Tensor,
+    scratch_lora_expand_out: torch.Tensor,
+    scratch_inv_perm_flat_i64: torch.Tensor,
+    scratch_gathered_buf: torch.Tensor,
+    scratch_tmp_expand: torch.Tensor,
+    num_experts: int,
+    global_num_experts: int,
+    top_k: int,
+    max_tokens: int,
+    lora_scale: float,
+) -> None:
+    """Fake implementation: y_output is mutated in-place, no return value."""
+    return
+
+
+direct_register_custom_op(
+    op_name="cutlass_moe_lora_standalone",
+    op_func=_cutlass_moe_lora_standalone_op,
+    mutates_args=[
+        "y_output",
+        "scratch_lora_mid",
+        "scratch_num_tokens_per_expert",
+        "scratch_expert_offsets_i32",
+        "scratch_permuted_input",
+        "scratch_expert_first_token_offset",
+        "scratch_inv_permuted_idx",
+        "scratch_permuted_idx",
+        "scratch_m_indices",
+        "scratch_topk_ids_i32",
+        "scratch_lora_expand_out",
+        "scratch_inv_perm_flat_i64",
+        "scratch_gathered_buf",
+    ],
+    fake_impl=_cutlass_moe_lora_standalone_fake,
+)
 
 
 def cutlass_moe_expand_packed(

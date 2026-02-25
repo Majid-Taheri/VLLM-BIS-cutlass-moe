@@ -219,7 +219,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             scale (float): Scaling factor for the operation
         """
 
-        x = x.view(-1, x.shape[-1])
+        x = x.reshape(-1, x.shape[-1])
         lora_shrink(
             x,
             lora_a_stacked,
@@ -395,7 +395,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
                 Each tensor has shape [num_loras, 1, lora_rank, hidden_size]
             scale (float): Scaling factor for the operation (applied in kernel)
         """
-        x = x.view(-1, x.shape[-1])
+        x = x.reshape(-1, x.shape[-1])
         num_tokens = x.size(0)
         
         bgmv_shrink(
@@ -537,6 +537,12 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             ".add_lora_linear() instead of being passed in."
         )
         
+        # Ensure x is contiguous — some quantized backends (MXFP4, Marlin)
+        # may produce non-contiguous hidden_states after layernorm + residual.
+        # Both Triton and BGMV kernels require contiguous inputs.
+        if not x.is_contiguous():
+            x = x.contiguous()
+
         r = lora_b_stacked[0].size(-1)
         num_tokens = x.size(0)
         num_slices = len(output_slices)
@@ -554,9 +560,16 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         cudagraph_batch_size = self._get_cudagraph_batch_size()
         batch_size_for_dispatch = cudagraph_batch_size if cudagraph_batch_size is not None else num_tokens
         is_small_batch = batch_size_for_dispatch <= SMALL_BATCH_THRESHOLD
-        # BGMV shrink is temporarily disabled to debug memory access issue
-        # When enabled: BGMV shrink for small batches, Triton shrink for large batches
-        if is_small_batch and USE_BGMV_LORA:
+
+        # BGMV kernel requires d_in to be a multiple of 128 and <= 28672.
+        # Fall back to Triton when dimensions are unsupported.
+        d_in = x.size(-1)
+        bgmv_supported = (USE_BGMV_LORA
+                          and d_in % 128 == 0
+                          and 128 <= d_in <= 28672
+                          and r in (8, 16, 32, 64))
+
+        if is_small_batch and bgmv_supported:
             buffer = torch.zeros(
                 (num_slices, num_tokens, r), dtype=x.dtype, device=x.device
             )
@@ -730,59 +743,88 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         fully_sharded: bool = False,
         offset: int = 0,
         token_lora_mapping: torch.Tensor | None = None,
-        # CUTLASS MoE LoRA CSR kwargs (optional — passed from decorator)
-        cutlass_csr: dict | None = None,
+        # CUTLASS MoE LoRA kwargs (optional — passed from decorator)
         cutlass_lora_ptrs: dict | None = None,
         cutlass_lora_scratch: dict | None = None,
+        cutlass_topk_ids: torch.Tensor | None = None,
     ):
         """
         Performs a fused forward computation for LoRA of Mixture-of-Experts (MoE) layer.
         """
         # ----------------------------------------------------------
-        # CUTLASS MoE LoRA fast path: CSR-based grouped GEMM
-        # Activated when base MoE backend is CUTLASS and CSR data available
+        # CUTLASS MoE LoRA fast path: backend-agnostic grouped GEMM
+        # Does its own moe_permute with pre-allocated buffers.
+        # Works with ANY base MoE backend (Marlin, Triton, CUTLASS, etc.)
+        # CUDA Graph safe: ALL buffers pre-allocated, ZERO allocations.
+        # Falls back to Triton if batch exceeds scratch buffer capacity.
         # ----------------------------------------------------------
         if (USE_CUTLASS_MOE_LORA
-                and cutlass_csr is not None
                 and cutlass_lora_ptrs is not None
                 and cutlass_lora_scratch is not None
-                and "x_packed" in cutlass_csr
-                and "expert_first_token_offset" in cutlass_csr):
+                and cutlass_topk_ids is not None):
             from vllm.lora.ops.cuda_ops.moe_cutlass_ops import (
-                cutlass_fused_moe_lora_csr,
+                cutlass_moe_lora_standalone,
+                _cutlass_moe_lora_standalone_call_count,
             )
+            # Log first activation to confirm CUTLASS path is taken
+            if _cutlass_moe_lora_standalone_call_count == 0:
+                import logging
+                logging.getLogger("vllm").info(
+                    "CUTLASS_MOE_LORA_STANDALONE: First activation! "
+                    "Using CUTLASS grouped GEMM for MoE LoRA "
+                    "(not Triton). num_experts=%d, x_shape=%s, y_shape=%s",
+                    cutlass_lora_scratch["num_experts"],
+                    tuple(x.shape), tuple(y.shape),
+                )
             assert "lora_a" in cutlass_lora_ptrs, (
                 "Expected 'lora_a' key in cutlass_lora_ptrs")
             assert "lora_b" in cutlass_lora_ptrs, (
                 "Expected 'lora_b' key in cutlass_lora_ptrs")
 
-            lora_a_ptrs = cutlass_lora_ptrs["lora_a"]
-            lora_b_ptrs = cutlass_lora_ptrs["lora_b"]
-            E = lora_a_ptrs.size(0)  # num experts
-            offsets = cutlass_csr["expert_first_token_offset"]
-            scratch = cutlass_lora_scratch
-
-            # CSR offsets from moe_permute are int64; C++ kernel needs int32.
-            # Convert offsets and derive num_tokens_per_expert, all GPU-only.
-            scratch["expert_offsets_i32"].copy_(offsets[:E + 1])
-            torch.diff(scratch["expert_offsets_i32"][:E + 1],
-                       out=scratch["num_tokens_per_expert"])
-
-            # lora_scale=1.0 is correct: vLLM's optimize() pre-merges
-            # alpha/rank into lora_b weights before set_lora() is called.
-            cutlass_fused_moe_lora_csr(
-                y_packed=y,
-                x_packed=cutlass_csr["x_packed"],
-                expert_first_token_offset=scratch["expert_offsets_i32"],
-                num_tokens_per_expert=scratch["num_tokens_per_expert"],
-                lora_a_ptr_device=lora_a_ptrs,
-                lora_b_ptr_device=lora_b_ptrs,
-                lora_scale=1.0,
-                y_lora_mid=scratch["lora_mid"],
-                s=scratch["s"],
-                tmp=scratch["tmp"],
-            )
-            return
+            # y is [num_tokens * top_k, d_out] or [num_tokens, top_k, d_out]
+            # x is the original hidden_states [num_tokens, d_in]
+            # cutlass_topk_ids is the ORIGINAL router topk_ids [num_tokens, top_k]
+            # Check capacity before calling custom op
+            top_k_s = cutlass_lora_scratch["top_k"]
+            max_tokens_s = cutlass_lora_scratch["max_tokens"]
+            if cutlass_topk_ids.dim() == 2:
+                actual_t = cutlass_topk_ids.size(0)
+            else:
+                actual_t = cutlass_topk_ids.size(0) // top_k_s
+            if actual_t <= max_tokens_s:
+                # Call the registered custom op — opaque to torch.compile,
+                # so moe_permute's internal allocations are hidden from
+                # the graph tracer. CUDA graph safe.
+                torch.ops.vllm.cutlass_moe_lora_standalone(
+                    y,
+                    x,
+                    cutlass_topk_ids,
+                    cutlass_lora_ptrs["lora_a"],
+                    cutlass_lora_ptrs["lora_b"],
+                    cutlass_lora_scratch["lora_mid"],
+                    cutlass_lora_scratch["s"],
+                    cutlass_lora_scratch["tmp"],
+                    cutlass_lora_scratch["num_tokens_per_expert"],
+                    cutlass_lora_scratch["expert_offsets_i32"],
+                    cutlass_lora_scratch["permuted_input_w13"],
+                    cutlass_lora_scratch["expert_first_token_offset"],
+                    cutlass_lora_scratch["inv_permuted_idx"],
+                    cutlass_lora_scratch["permuted_idx"],
+                    cutlass_lora_scratch["m_indices"],
+                    cutlass_lora_scratch["token_expert_indices"],
+                    cutlass_lora_scratch["topk_ids_i32"],
+                    cutlass_lora_scratch["lora_expand_out"],
+                    cutlass_lora_scratch["inv_perm_flat_i64"],
+                    cutlass_lora_scratch["gathered_buf"],
+                    cutlass_lora_scratch.get("tmp_expand", cutlass_lora_scratch["tmp"]),
+                    cutlass_lora_scratch["num_experts"],
+                    cutlass_lora_scratch["global_num_experts"],
+                    cutlass_lora_scratch["top_k"],
+                    cutlass_lora_scratch["max_tokens"],
+                    1.0,  # lora_scale
+                )
+                return
+            # Batch exceeds scratch capacity — fall through to Triton
 
         # ----------------------------------------------------------
         # Triton LoRA path (original)

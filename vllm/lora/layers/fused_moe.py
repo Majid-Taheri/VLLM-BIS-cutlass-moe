@@ -232,6 +232,10 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                     )
                 #
 
+                cutlass_kwargs = self._get_cutlass_lora_kwargs("w13")
+                if cutlass_kwargs:
+                    cutlass_kwargs["cutlass_topk_ids"] = curr_topk_ids
+
                 self.punica_wrapper.add_lora_fused_moe(
                     input.view(-1, top_k, input.shape[-1]),
                     hidden_states,
@@ -248,7 +252,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                     self.adapter_enabled,
                     fully_sharded=self.fully_sharded,
                     token_lora_mapping=token_lora_mapping,
-                    **self._get_cutlass_lora_kwargs("w13"),
+                    **cutlass_kwargs,
                 )
 
                 result = func(*args, **kwargs)
@@ -301,6 +305,11 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
                 shard_size_w2 = divide(self.base_layer.hidden_size, self.tp_size)
 
+                # w2 path: x_input is [num_tokens*top_k, intermediate_size]
+                # which is incompatible with moe_permute (expects [num_tokens, d_in]).
+                # Fall back to Triton LoRA for w2.
+                cutlass_kwargs_w2 = {}
+
                 self.punica_wrapper.add_lora_fused_moe(
                     intermediate_cache3,
                     intermediate_cache2,
@@ -319,7 +328,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                     fully_sharded=self.fully_sharded,
                     offset=shard_size_w2 * self.tp_rank if self.fully_sharded else 0,
                     token_lora_mapping=token_lora_mapping,
-                    **self._get_cutlass_lora_kwargs("w2"),
+                    **cutlass_kwargs_w2,
                 )
 
                 result = func(*args, **kwargs)
@@ -587,16 +596,30 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             self._precompute_cutlass_lora_ptrs(index, num_experts)
 
     def _create_cutlass_lora_scratch(self, lora_config: LoRAConfig):
-        """Pre-allocate SMALL scratch buffers for CUTLASS MoE LoRA.
+        """Pre-allocate ALL buffers for CUTLASS MoE LoRA.
 
-        Only rank-sized mid buffer + workspace. NO large buffers.
-        Memory per layer: ~2-4MB (rank-sized) + ~4MB (CUTLASS tmp)
+        Includes moe_permute intermediates for CUDA graph safety.
+        ALL buffers are max-sized and pre-allocated — ZERO allocations in forward.
         """
         E = self.base_layer.local_num_experts
+        # Use global num experts for moe_permute (needed for routing)
+        global_E = self.base_layer.num_experts
         rank = lora_config.max_lora_rank
-        max_tokens = self.base_layer.vllm_config.scheduler_config.max_num_batched_tokens
+        # Use max_cudagraph_capture_size if available (typically 1024),
+        # otherwise fall back to max_num_batched_tokens.
+        # The scratch buffers only need to handle the largest CUDA graph
+        # capture size, not the full prefill size (which runs eager).
+        compilation_config = self.base_layer.vllm_config.compilation_config
+        if (compilation_config is not None
+                and hasattr(compilation_config, 'max_cudagraph_capture_size')
+                and compilation_config.max_cudagraph_capture_size > 0):
+            max_tokens = compilation_config.max_cudagraph_capture_size
+        else:
+            max_tokens = self.base_layer.vllm_config.scheduler_config.max_num_batched_tokens
         top_k = self.base_layer.top_k
-        max_padded = max_tokens * top_k + E * 15
+        hidden_size = self.base_layer.hidden_size
+        intermediate_size = self.base_layer.intermediate_size_per_partition
+        max_padded = max_tokens * top_k
         dtype = lora_config.lora_dtype
         device = self.device
 
@@ -604,13 +627,54 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         tmp_size = per_expert_bytes * E + 128 + 4 * 1024 * 1024
 
         self._cutlass_lora_scratch = {
+            # CUTLASS GEMM scratch — SEPARATE tmp buffers for shrink and expand.
+            # Both GEMMs carve workspace (ptr arrays, strides, TMA descriptors)
+            # from the tmp buffer. If they share the same buffer, the expand
+            # overwrites shrink's workspace. With CUDA graphs, this causes
+            # stale TMA descriptors on replay → cudaErrorIllegalAddress.
             "lora_mid": torch.empty(max_padded, rank, dtype=dtype, device=device),
             "s": torch.empty(0, dtype=torch.int32, device=device),
             "tmp": torch.empty(tmp_size, dtype=torch.uint8, device=device),
-            "num_tokens_i64": torch.empty(E, dtype=torch.int64, device=device),
+            "tmp_expand": torch.empty(tmp_size, dtype=torch.uint8, device=device),
             "num_tokens_per_expert": torch.empty(E, dtype=torch.int32, device=device),
-            # CSR offsets from moe_permute are int64, but C++ kernel needs int32
             "expert_offsets_i32": torch.empty(E + 1, dtype=torch.int32, device=device),
+            # moe_permute pre-allocated intermediates (CUDA graph safe)
+            "permuted_input_w13": torch.empty(
+                max_padded, hidden_size, dtype=dtype, device=device),
+            "permuted_input_w2": torch.empty(
+                max_padded, intermediate_size, dtype=dtype, device=device),
+            "expert_first_token_offset": torch.empty(
+                E + 1, dtype=torch.int64, device=device),
+            "inv_permuted_idx": torch.empty(
+                max_tokens, top_k, dtype=torch.int32, device=device),
+            "permuted_idx": torch.full(
+                (max_padded,), max_tokens * top_k,
+                dtype=torch.int32, device=device),
+            "m_indices": torch.full(
+                (max_padded,), -1, dtype=torch.int32, device=device),
+            "token_expert_indices": torch.arange(
+                0, max_tokens * top_k,
+                dtype=torch.int32, device=device).reshape(max_tokens, top_k),
+            "topk_ids_i32": torch.empty(
+                max_tokens, top_k, dtype=torch.int32, device=device),
+            # Expand output buffer — LoRA result in permuted order before scatter
+            # For w13 (gate_up_proj): d_out = intermediate_size * 2 (gated)
+            # For w2 (down_proj): d_out = hidden_size
+            # Use max to handle both cases
+            "lora_expand_out": torch.empty(
+                max_padded, max(hidden_size, intermediate_size * 2),
+                dtype=dtype, device=device),
+            # Scatter pre-allocated buffers (CUDA graph safe — no .long() alloc)
+            "inv_perm_flat_i64": torch.empty(
+                max_padded, dtype=torch.int64, device=device),
+            "gathered_buf": torch.empty(
+                max_padded, max(hidden_size, intermediate_size * 2),
+                dtype=dtype, device=device),
+            # Metadata
+            "max_tokens": max_tokens,
+            "top_k": top_k,
+            "num_experts": E,
+            "global_num_experts": global_E,
         }
 
     def _precompute_cutlass_lora_ptrs(self, lora_index: int, num_experts: int):
@@ -639,6 +703,10 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
     def _get_cutlass_lora_kwargs(self, which: str) -> dict:
         """Build the extra kwargs for add_lora_fused_moe CUTLASS path.
 
+        Backend-agnostic: does NOT depend on base MoE producing CSR data.
+        The CUTLASS LoRA path does its own moe_permute using pre-allocated
+        scratch buffers.
+
         Args:
             which: "w13" or "w2" — selects which pointer set to pass.
 
@@ -652,21 +720,17 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         if not hasattr(self, '_cutlass_lora_scratch'):
             return {}
 
-        # Get the fused_experts from the modular kernel
-        fused_experts = self.base_layer.quant_method.moe_mk.fused_experts
-        _csr = getattr(fused_experts, '_cutlass_csr', None)
-        if _csr is None or "x_packed" not in _csr:
-            return {}
-
         active_idx = next(iter(self._cutlass_lora_ptrs))
         ptrs = self._cutlass_lora_ptrs[active_idx]
         return {
-            "cutlass_csr": _csr,
             "cutlass_lora_ptrs": {
                 "lora_a": ptrs[f"{which}_a"],
                 "lora_b": ptrs[f"{which}_b"],
             },
             "cutlass_lora_scratch": self._cutlass_lora_scratch,
+            # topk_ids will be filled by the decorator before calling
+            # add_lora_fused_moe — see act_decorator/moe_sum_decorator
+            "cutlass_topk_ids": None,
         }
 
     def forward(self, *args, **kwargs):
@@ -755,6 +819,10 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
         self._create_lora_a_weights(max_loras, lora_config)
         self._create_lora_b_weights(max_loras, lora_config)
 
+        # Pre-allocate CUTLASS MoE LoRA scratch buffers
+        if USE_CUTLASS_MOE_LORA:
+            self._create_cutlass_lora_scratch(lora_config)
+
     def _slice_w13_b(self, w13_lora_b: torch.Tensor):
         if self.tp_size == 1:
             return w13_lora_b
@@ -821,6 +889,11 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
         self.w2_lora_b_stacked[0][
             index, :, : sliced_w2_lora_b.shape[1], : sliced_w2_lora_b.shape[2]
         ].copy_(sliced_w2_lora_b, non_blocking=True)
+
+        # Pre-compute per-expert LoRA pointer arrays for CUTLASS grouped GEMM.
+        if USE_CUTLASS_MOE_LORA:
+            num_experts = self.w13_lora_a_stacked[0].shape[1]
+            self._precompute_cutlass_lora_ptrs(index, num_experts)
 
     @property
     def w13_input_size(self):
