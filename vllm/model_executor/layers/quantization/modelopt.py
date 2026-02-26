@@ -719,6 +719,7 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
         # Select Fp8 MoE backend
         self.fp8_backend, self.experts_cls = select_fp8_moe_backend(
             config=self.moe,
+            allow_vllm_cutlass=True,
             weight_key=kFp8StaticTensorSym,
             activation_key=kFp8StaticTensorSym,
         )

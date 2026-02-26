@@ -169,6 +169,19 @@ void cutlass_group_gemm_caller(
   GemmOp gemm_op;
   CUTLASS_CHECK(gemm_op.can_implement(args));
 
+  // DEBUG: Check if FP8 CUTLASS MoE runs inside CUDA graph capture
+  {
+    cudaStreamCaptureStatus capture_status;
+    cudaStreamIsCapturing(stream, &capture_status);
+    if (capture_status == cudaStreamCaptureStatusActive) {
+      fprintf(stderr, "[DEBUG FP8_CUTLASS_MOE] cutlass_group_gemm_caller: "
+              "INSIDE CUDA graph capture! num_experts=%d\n", num_experts);
+    } else {
+      fprintf(stderr, "[DEBUG FP8_CUTLASS_MOE] cutlass_group_gemm_caller: "
+              "NOT inside CUDA graph capture. num_experts=%d\n", num_experts);
+    }
+  }
+
   size_t workspace_size = gemm_op.get_workspace_size(args);
   auto const workspace_options =
       torch::TensorOptions().dtype(torch::kUInt8).device(a_tensors.device());

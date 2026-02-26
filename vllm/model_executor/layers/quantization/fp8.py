@@ -719,7 +719,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             config=self.moe,
             weight_key=weight_key,
             activation_key=activation_key,
-            allow_vllm_cutlass=False,
+            allow_vllm_cutlass=True,
         )
 
     def create_weights(
