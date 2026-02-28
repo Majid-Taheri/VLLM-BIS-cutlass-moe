@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <torch/all.h>
 #include <cstdint>
+#include <unordered_map>
 
 #include "moe_cutlass/config.h"
 
@@ -22,7 +23,7 @@
 using namespace cute;
 
 // ============================================================================
-// Type mapping: CUDA native → CUTLASS
+// Type mapping: CUDA native -> CUTLASS
 // ============================================================================
 template <typename T> struct cutlass_dtype { using type = T; };
 template <> struct cutlass_dtype<half> { using type = cutlass::half_t; };
@@ -93,10 +94,6 @@ using MoeExpandBf16  = MoeGemmConfig<cutlass::bfloat16_t, MoeExpandKernelConfig>
 
 // ============================================================================
 // GPU kernel: precompute_moe_gemm_args
-//
-// Runs on GPU, reads from device-resident tensors only.
-// One thread-block per expert.
-// CUDA Graph safe: no H↔D memcpy, no host logic.
 // ============================================================================
 template <typename GemmConfig, typename cutlass_t>
 __global__ void precompute_moe_gemm_args(
@@ -141,7 +138,7 @@ __global__ void precompute_moe_gemm_args(
 }
 
 // ============================================================================
-// alloc_from_buf: carve sequential allocations from a pre-allocated buffer
+// alloc_from_buf / align_buf
 // ============================================================================
 template <typename T>
 inline T *alloc_from_buf(void **buf, int n) {
@@ -150,20 +147,39 @@ inline T *alloc_from_buf(void **buf, int n) {
   return p;
 }
 
-inline void *align_ptr(void *ptr, size_t alignment) {
-  uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+inline void *align_buf(void **buf, size_t alignment) {
+  uintptr_t addr = reinterpret_cast<uintptr_t>(*buf);
   uintptr_t aligned = (addr + alignment - 1) & ~(alignment - 1);
-  return reinterpret_cast<void *>(aligned);
+  *buf = reinterpret_cast<void *>(aligned);
+  return *buf;
 }
 
 // ============================================================================
-// run_moe_packed_kernel: CUTLASS Grouped GEMM launch
+// Per-workspace initialization tracking for Approach B.
+// Key = tmp buffer data_ptr. Each MoE layer has unique tmp buffer.
+// ============================================================================
+static thread_local std::unordered_map<uintptr_t, bool> g_workspace_initialized;
+
+// ============================================================================
+// run_moe_packed_kernel: Approach B -- CUDA Graph compatible
 //
-// CUDA Graph compatible: matches the pattern used by vLLM's FP8 CUTLASS MoE
-// (cutlass_group_gemm_caller in grouped_mm_c3x.cuh):
-//   - Stack-local GemmOp (created fresh each call)
-//   - Fresh workspace via torch::empty (graph pool safe)
-//   - Single-shot gemm_op.run(args, workspace, stream)
+// First call (warmup, eager):
+//   gemm_op.initialize(args, workspace, stream)
+//     -> GemmKernel::initialize_workspace()  [sets up barriers - NOT graph safe]
+//     -> params_ = GemmKernel::to_underlying_arguments()
+//     -> cudaFuncSetAttribute for smem
+//   gemm_op.run(gemm_op.params(), stream)
+//     -> just kernel launch
+//
+// Subsequent calls (graph capture + replay):
+//   params = GemmKernel::to_underlying_arguments(args, workspace)
+//     -> host-only computation, builds Params with stable device pointers
+//   gemm_op.run(params, stream)
+//     -> just kernel launch (the only thing recorded in the graph)
+//
+// NO initialize_workspace() during capture/replay.
+// NO cudaMemcpyAsync from host stack during capture/replay.
+// NO torch::empty in hot path.
 // ============================================================================
 template <typename GemmConfig, typename DType>
 bool run_moe_packed_kernel(
@@ -173,6 +189,7 @@ bool run_moe_packed_kernel(
     int32_t *expert_offsets_padded,
     int32_t *num_tokens_per_expert,
     void *tmp_d,
+    size_t tmp_size_bytes,
     int num_experts,
     int d_in,
     int d_out,
@@ -182,6 +199,8 @@ bool run_moe_packed_kernel(
 {
   using cutlass_t = typename cutlass_dtype<DType>::type;
   using Gemm = typename GemmConfig::Gemm;
+  using GemmKernel = typename GemmConfig::GemmKernel;
+  using Params = typename GemmKernel::Params;
   using StrideA = typename GemmConfig::StrideA;
   using StrideB = typename GemmConfig::StrideB;
   using StrideC = typename GemmConfig::StrideC;
@@ -190,47 +209,35 @@ bool run_moe_packed_kernel(
 
   if (num_experts == 0) return true;
 
-  // ---- Carve arrays from pre-allocated tmp buffer ----
-  auto ptr_Y = alloc_from_buf<cutlass_t *>(&tmp_d, num_experts);
-  auto ptr_X = alloc_from_buf<cutlass_t *>(&tmp_d, num_experts);
-  auto ptr_W = alloc_from_buf<cutlass_t *>(&tmp_d, num_experts);
-  auto s_X   = alloc_from_buf<StrideA>(&tmp_d, num_experts);
-  auto s_W   = alloc_from_buf<StrideB>(&tmp_d, num_experts);
-  auto s_C   = alloc_from_buf<StrideC>(&tmp_d, num_experts);
-  auto s_Y   = alloc_from_buf<StrideD>(&tmp_d, num_experts);
-  auto all_problems = alloc_from_buf<UnderlyingProblemShape>(&tmp_d, num_experts);
+  uintptr_t tmp_key = reinterpret_cast<uintptr_t>(tmp_d);
+  void *buf_cursor = tmp_d;
 
-  // DEBUG: Check if LoRA CUTLASS MoE runs inside CUDA graph capture
-  {
-    cudaStreamCaptureStatus capture_status;
-    cudaStreamIsCapturing(stream, &capture_status);
-    if (capture_status == cudaStreamCaptureStatusActive) {
-      fprintf(stderr, "[DEBUG LORA_CUTLASS_MOE] run_moe_packed_kernel: "
-              "INSIDE CUDA graph capture! num_experts=%d d_in=%d d_out=%d\n",
-              num_experts, d_in, d_out);
-    } else {
-      fprintf(stderr, "[DEBUG LORA_CUTLASS_MOE] run_moe_packed_kernel: "
-              "NOT inside CUDA graph capture. num_experts=%d d_in=%d d_out=%d\n",
-              num_experts, d_in, d_out);
-    }
-  }
+  // Carve arrays from pre-allocated tmp buffer (fixed addresses)
+  auto ptr_Y = alloc_from_buf<cutlass_t *>(&buf_cursor, num_experts);
+  auto ptr_X = alloc_from_buf<cutlass_t *>(&buf_cursor, num_experts);
+  auto ptr_W = alloc_from_buf<cutlass_t *>(&buf_cursor, num_experts);
+  auto s_X   = alloc_from_buf<StrideA>(&buf_cursor, num_experts);
+  auto s_W   = alloc_from_buf<StrideB>(&buf_cursor, num_experts);
+  auto s_C   = alloc_from_buf<StrideC>(&buf_cursor, num_experts);
+  auto s_Y   = alloc_from_buf<StrideD>(&buf_cursor, num_experts);
+  auto all_problems = alloc_from_buf<UnderlyingProblemShape>(&buf_cursor, num_experts);
 
-  // ---- GPU-side arg precomputation ----
+  // Align and carve GEMM workspace (for barriers etc.)
+  align_buf(&buf_cursor, 256);
+  void *gemm_workspace = buf_cursor;
+  uintptr_t ws_start = reinterpret_cast<uintptr_t>(gemm_workspace);
+  uintptr_t buf_end = reinterpret_cast<uintptr_t>(tmp_d) + tmp_size_bytes;
+  size_t available_workspace = (buf_end > ws_start) ? (buf_end - ws_start) : 0;
+
+  // GPU-side arg precomputation -- runs every call, graph-safe
   precompute_moe_gemm_args<GemmConfig, cutlass_t>
       <<<num_experts, 1, 0, stream>>>(
           all_problems, ptr_Y, ptr_X, ptr_W, s_X, s_W, s_C, s_Y,
-          (cutlass_t *)x_packed,
-          (cutlass_t *)y_packed,
-          w_ptr_device,
-          expert_offsets_padded,
-          num_tokens_per_expert,
+          (cutlass_t *)x_packed, (cutlass_t *)y_packed,
+          w_ptr_device, expert_offsets_padded, num_tokens_per_expert,
           d_in, d_out, num_experts);
 
-  // ---- CUTLASS Grouped GEMM ----
-  // Match the EXACT pattern from vLLM's FP8 CUTLASS MoE
-  // (cutlass_group_gemm_caller in grouped_mm_c3x.cuh):
-  // Stack-local hw_info, stack-local args, stack-local gemm_op,
-  // fresh workspace allocation, single-shot run(args, workspace, stream).
+  // Cached hw_info (no cudaGetDevice in hot path)
   static const cutlass::KernelHardwareInfo hw_info = [] {
     cutlass::KernelHardwareInfo info;
     cudaGetDevice(&info.device_id);
@@ -239,6 +246,7 @@ bool run_moe_packed_kernel(
     return info;
   }();
 
+  // Build Arguments on host stack -- all device pointers are stable (from tmp_d)
   typename Gemm::Arguments args{
     cutlass::gemm::GemmUniversalMode::kGrouped,
     {num_experts, all_problems, nullptr},
@@ -252,19 +260,42 @@ bool run_moe_packed_kernel(
     return false;
   }
 
-  // Fresh workspace allocation — during CUDA graph capture, this allocates
-  // from the graph's private memory pool. The address is deterministic
-  // within a given graph capture. This is the same pattern used by vLLM's
-  // FP8 CUTLASS MoE which works with CUDA graphs.
-  size_t workspace_size = gemm_op.get_workspace_size(args);
-  auto workspace_options = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA);
-  auto workspace = torch::empty(workspace_size, workspace_options);
+  size_t needed_workspace = gemm_op.get_workspace_size(args);
+  TORCH_CHECK(available_workspace >= needed_workspace,
+      "CUTLASS MoE: tmp buffer too small. Need ", needed_workspace,
+      " bytes, have ", available_workspace);
 
-  // Single-shot run: initialize + launch in one call.
-  // The args struct lives on the stack — same as FP8 CUTLASS MoE path.
-  cutlass::Status status = gemm_op.run(args, workspace.data_ptr(), stream);
-  if (status != cutlass::Status::kSuccess) {
-    return false;
+  // ---- Approach B: split initialize vs run ----
+  auto it = g_workspace_initialized.find(tmp_key);
+  bool first_call = (it == g_workspace_initialized.end() || !it->second);
+
+  if (first_call) {
+    // FIRST CALL (warmup, eager mode — NOT inside graph capture):
+    // Use convenience run(args, workspace, stream) which internally does:
+    //   1. initialize_workspace() -- barrier setup (NOT graph safe, OK in eager)
+    //   2. params_ = to_underlying_arguments() -- builds Params
+    //   3. cudaFuncSetAttribute for shared memory
+    //   4. kernel launch
+    cutlass::Status status = gemm_op.run(args, gemm_workspace, stream);
+    if (status != cutlass::Status::kSuccess) {
+      return false;
+    }
+    g_workspace_initialized[tmp_key] = true;
+  } else {
+    // SUBSEQUENT CALLS (graph capture + replay):
+    // Skip initialize_workspace() entirely -- barriers already set up.
+    // Just rebuild Params (host-only, no CUDA ops) and launch kernel.
+    //
+    // to_underlying_arguments() builds a Params struct on the host stack
+    // containing device pointers from our stable tmp_d buffer.
+    // run(params) launches the kernel -- THIS is what gets recorded in the graph.
+    // On replay, the kernel re-reads from the fixed device addresses where
+    // precompute_moe_gemm_args has deposited fresh data.
+    typename Gemm::Params params = GemmKernel::to_underlying_arguments(args, gemm_workspace);
+    cutlass::Status run_status = gemm_op.run(params, stream);
+    if (run_status != cutlass::Status::kSuccess) {
+      return false;
+    }
   }
 
   return true;
@@ -278,7 +309,7 @@ size_t moe_cutlass_tmp_size(int num_experts, size_t max_gemm_workspace) {
       sizeof(void *) * 3 +
       sizeof(typename MoeShrinkFp16::StrideA) * 4 +
       sizeof(typename MoeProblemShape::UnderlyingProblemShape);
-  return per_expert * num_experts + max_gemm_workspace;
+  return per_expert * num_experts + 256 + max_gemm_workspace;
 }
 
 // ============================================================================
@@ -293,7 +324,6 @@ void dispatch_moe_shrink_packed(torch::Tensor y_packed,
                                 torch::Tensor tmp)
 {
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-
   TORCH_CHECK(y_packed.is_cuda() && x_packed.is_cuda(), "Tensors must be on CUDA");
   TORCH_CHECK(y_packed.is_contiguous() && x_packed.is_contiguous(), "Must be contiguous");
   TORCH_CHECK(w_ptr.is_cuda() && w_ptr.scalar_type() == at::kLong, "w_ptr must be int64 CUDA");
@@ -301,6 +331,7 @@ void dispatch_moe_shrink_packed(torch::Tensor y_packed,
   int num_experts = num_tokens_per_expert.size(0);
   int d_in  = x_packed.size(1);
   int d_out = y_packed.size(1);
+  size_t tmp_bytes = static_cast<size_t>(tmp.numel()) * tmp.element_size();
 
   bool ok = false;
   if (x_packed.scalar_type() == at::kHalf) {
@@ -309,14 +340,14 @@ void dispatch_moe_shrink_packed(torch::Tensor y_packed,
         (int64_t *)w_ptr.data_ptr(),
         (int32_t *)expert_offsets_padded.data_ptr(),
         (int32_t *)num_tokens_per_expert.data_ptr(),
-        tmp.data_ptr(), num_experts, d_in, d_out, stream);
+        tmp.data_ptr(), tmp_bytes, num_experts, d_in, d_out, stream);
   } else if (x_packed.scalar_type() == at::kBFloat16) {
     ok = run_moe_packed_kernel<MoeShrinkBf16, nv_bfloat16>(
         (nv_bfloat16 *)y_packed.data_ptr(), (nv_bfloat16 *)x_packed.data_ptr(),
         (int64_t *)w_ptr.data_ptr(),
         (int32_t *)expert_offsets_padded.data_ptr(),
         (int32_t *)num_tokens_per_expert.data_ptr(),
-        tmp.data_ptr(), num_experts, d_in, d_out, stream);
+        tmp.data_ptr(), tmp_bytes, num_experts, d_in, d_out, stream);
   } else {
     TORCH_CHECK(false, "Unsupported dtype: ", x_packed.scalar_type());
   }
@@ -332,7 +363,6 @@ void dispatch_moe_expand_packed(torch::Tensor y_packed,
                                 torch::Tensor tmp)
 {
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-
   TORCH_CHECK(y_packed.is_cuda() && x_packed.is_cuda(), "Tensors must be on CUDA");
   TORCH_CHECK(y_packed.is_contiguous() && x_packed.is_contiguous(), "Must be contiguous");
   TORCH_CHECK(w_ptr.is_cuda() && w_ptr.scalar_type() == at::kLong, "w_ptr must be int64 CUDA");
@@ -340,6 +370,7 @@ void dispatch_moe_expand_packed(torch::Tensor y_packed,
   int num_experts = num_tokens_per_expert.size(0);
   int d_in  = x_packed.size(1);
   int d_out = y_packed.size(1);
+  size_t tmp_bytes = static_cast<size_t>(tmp.numel()) * tmp.element_size();
 
   bool ok = false;
   if (x_packed.scalar_type() == at::kHalf) {
@@ -348,14 +379,14 @@ void dispatch_moe_expand_packed(torch::Tensor y_packed,
         (int64_t *)w_ptr.data_ptr(),
         (int32_t *)expert_offsets_padded.data_ptr(),
         (int32_t *)num_tokens_per_expert.data_ptr(),
-        tmp.data_ptr(), num_experts, d_in, d_out, stream);
+        tmp.data_ptr(), tmp_bytes, num_experts, d_in, d_out, stream);
   } else if (x_packed.scalar_type() == at::kBFloat16) {
     ok = run_moe_packed_kernel<MoeExpandBf16, nv_bfloat16>(
         (nv_bfloat16 *)y_packed.data_ptr(), (nv_bfloat16 *)x_packed.data_ptr(),
         (int64_t *)w_ptr.data_ptr(),
         (int32_t *)expert_offsets_padded.data_ptr(),
         (int32_t *)num_tokens_per_expert.data_ptr(),
-        tmp.data_ptr(), num_experts, d_in, d_out, stream);
+        tmp.data_ptr(), tmp_bytes, num_experts, d_in, d_out, stream);
   } else {
     TORCH_CHECK(false, "Unsupported dtype: ", x_packed.scalar_type());
   }
@@ -372,7 +403,6 @@ void dispatch_moe_expand_packed_add(torch::Tensor y_packed,
                                     double alpha)
 {
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-
   TORCH_CHECK(y_packed.is_cuda() && x_packed.is_cuda(), "Tensors must be on CUDA");
   TORCH_CHECK(y_packed.is_contiguous() && x_packed.is_contiguous(), "Must be contiguous");
   TORCH_CHECK(w_ptr.is_cuda() && w_ptr.scalar_type() == at::kLong, "w_ptr must be int64 CUDA");
@@ -381,6 +411,7 @@ void dispatch_moe_expand_packed_add(torch::Tensor y_packed,
   int d_in  = x_packed.size(1);
   int d_out = y_packed.size(1);
   float alpha_f = static_cast<float>(alpha);
+  size_t tmp_bytes = static_cast<size_t>(tmp.numel()) * tmp.element_size();
 
   bool ok = false;
   if (x_packed.scalar_type() == at::kHalf) {
@@ -389,7 +420,7 @@ void dispatch_moe_expand_packed_add(torch::Tensor y_packed,
         (int64_t *)w_ptr.data_ptr(),
         (int32_t *)expert_offsets_padded.data_ptr(),
         (int32_t *)num_tokens_per_expert.data_ptr(),
-        tmp.data_ptr(), num_experts, d_in, d_out, stream,
+        tmp.data_ptr(), tmp_bytes, num_experts, d_in, d_out, stream,
         alpha_f, 1.0f);
   } else if (x_packed.scalar_type() == at::kBFloat16) {
     ok = run_moe_packed_kernel<MoeExpandBf16, nv_bfloat16>(
@@ -397,7 +428,7 @@ void dispatch_moe_expand_packed_add(torch::Tensor y_packed,
         (int64_t *)w_ptr.data_ptr(),
         (int32_t *)expert_offsets_padded.data_ptr(),
         (int32_t *)num_tokens_per_expert.data_ptr(),
-        tmp.data_ptr(), num_experts, d_in, d_out, stream,
+        tmp.data_ptr(), tmp_bytes, num_experts, d_in, d_out, stream,
         alpha_f, 1.0f);
   } else {
     TORCH_CHECK(false, "Unsupported dtype: ", x_packed.scalar_type());

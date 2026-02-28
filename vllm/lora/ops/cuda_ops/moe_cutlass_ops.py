@@ -37,7 +37,8 @@ from vllm.utils.torch_utils import direct_register_custom_op
 #   - moe_permute / Python scatter ops (crash persists with no-op)
 # Set to False for normal operation.
 # ============================================================================
-_DEBUG_NOOP_GEMM = False  # Isolation test done — CUTLASS GEMMs confirmed as crash source
+_DEBUG_NOOP_GEMM = False  # Set back to False, using _DEBUG_STEP instead
+_DEBUG_STEP = 3  # 0=run all, 1=skip shrink only, 2=skip shrink+expand, 3=skip scatter only
 
 # Call counter for integration test observability.
 # Incremented inside cutlass_fused_moe_lora_csr() on each invocation.
@@ -239,10 +240,7 @@ def cutlass_moe_lora_standalone(
     s = scratch["s"]
     tmp = scratch["tmp"]
 
-    if _DEBUG_NOOP_GEMM:
-        # DEBUG: Skip CUTLASS GEMM — just zero the output.
-        # If crash persists, the bug is in moe_permute/scatter/Python ops.
-        # If crash goes away, the bug is in the CUTLASS GEMM kernels.
+    if _DEBUG_NOOP_GEMM or _DEBUG_STEP >= 1:
         y_lora_mid.zero_()
     else:
         cutlass_moe_shrink_packed(
@@ -256,18 +254,15 @@ def cutlass_moe_lora_standalone(
     lora_expand_permuted = lora_expand_out[:max_padded, :d_out]
     lora_expand_permuted.zero_()
 
-    if not _DEBUG_NOOP_GEMM:
-        # Use SEPARATE tmp buffer for expand — shrink and expand each need
-        # their own workspace because CUTLASS carves TMA descriptors from it.
-        # With CUDA graphs, if both share the same buffer, the expand's
-        # carved workspace overwrites shrink's TMA descriptors. On replay,
-        # shrink uses stale descriptors → cudaErrorIllegalAddress.
+    if not (_DEBUG_NOOP_GEMM or _DEBUG_STEP >= 2):
         tmp_expand = scratch.get("tmp_expand", tmp)
         cutlass_moe_expand_packed(
             lora_expand_permuted, y_lora_mid, expert_offsets_i32,
             num_tokens_per_expert, lora_b_ptrs, s, tmp_expand
         )
-    # else: lora_expand_permuted stays zeroed — no LoRA contribution
+
+    if _DEBUG_STEP >= 3:
+        return True  # Skip scatter
 
     # --- Step 5: Scatter from permuted order back to original token order ---
     # inv_permuted_idx has shape [num_tokens, top_k] — flatten to [padded].
