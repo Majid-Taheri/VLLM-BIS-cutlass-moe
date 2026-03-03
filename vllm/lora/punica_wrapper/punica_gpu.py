@@ -829,6 +829,14 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         # ----------------------------------------------------------
         # Triton LoRA path (original)
         # ----------------------------------------------------------
+        if not hasattr(self, '_triton_moe_lora_logged'):
+            import logging
+            logging.getLogger("vllm").info(
+                "TRITON_MOE_LORA: Using Triton fused MoE LoRA kernel "
+                "(CUTLASS not enabled). x_shape=%s, y_shape=%s",
+                tuple(x.shape), tuple(y.shape),
+            )
+            self._triton_moe_lora_logged = True
         (
             token_lora_mapping_meta,
             _,

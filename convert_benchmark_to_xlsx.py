@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
 Convert CUTLASS MoE benchmark summary files to an Excel spreadsheet.
 Format matches KernelTuner benchmark style with horizontal layout.
@@ -34,8 +35,8 @@ def parse_summary(filepath):
     current_test = None
     with open(filepath) as f:
         for line in f:
-            line = line.strip()
-            m = re.match(r"---\s+(\S+)\s+\|\s+concurrency=(\d+)\s+---", line)
+            line = line.strip() 
+            m = re.match(r"---\s+(\S+)\s+\|\s+conc=(\d+)\s+---", line)
             if m:
                 current_test = (m.group(1), int(m.group(2)))
                 results[current_test] = {}
