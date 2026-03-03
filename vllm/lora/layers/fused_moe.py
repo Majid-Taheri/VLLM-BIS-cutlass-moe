@@ -305,10 +305,17 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
                 shard_size_w2 = divide(self.base_layer.hidden_size, self.tp_size)
 
-                # w2 path: x_input is [num_tokens*top_k, intermediate_size]
-                # which is incompatible with moe_permute (expects [num_tokens, d_in]).
-                # Fall back to Triton LoRA for w2.
-                cutlass_kwargs_w2 = {}
+                # w2 path: x_input is [num_tokens*top_k, intermediate_size].
+                # We treat this as num_tokens_w2 = num_tokens*top_k individual
+                # tokens with top_k_w2 = 1, using flattened topk_ids.
+                cutlass_kwargs_w2 = self._get_cutlass_lora_kwargs("w2")
+                if cutlass_kwargs_w2:
+                    # Flatten topk_ids: [num_tokens, top_k] → [num_tokens*top_k]
+                    # Each row of intermediate_cache2 maps to exactly 1 expert.
+                    curr_topk_ids = moe_state_dict["topk_ids"]
+                    cutlass_kwargs_w2["cutlass_topk_ids"] = curr_topk_ids.reshape(-1, 1)
+                    # Override scratch to use w2-specific buffers
+                    cutlass_kwargs_w2["cutlass_lora_scratch"] = self._cutlass_lora_scratch_w2
 
                 self.punica_wrapper.add_lora_fused_moe(
                     intermediate_cache3,
@@ -673,6 +680,56 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             # Metadata
             "max_tokens": max_tokens,
             "top_k": top_k,
+            "num_experts": E,
+            "global_num_experts": global_E,
+        }
+
+        # w2 scratch: treats [num_tokens*top_k] as individual tokens with top_k=1.
+        # d_in = intermediate_size, d_out = hidden_size.
+        # max_tokens_w2 = max_tokens * top_k (each expanded token is a "token")
+        max_tokens_w2 = max_padded  # num_tokens * top_k
+        top_k_w2 = 1
+        max_padded_w2 = max_tokens_w2 * top_k_w2  # same as max_padded
+
+        # Per-expert bytes for w2 GEMM workspace
+        per_expert_bytes_w2 = (8 * 3 + 24 * 4 + 12)
+        gemm_workspace_bytes = 8 * 1024 * 1024
+        tmp_size_w2 = per_expert_bytes_w2 * E + 256 + gemm_workspace_bytes
+
+        self._cutlass_lora_scratch_w2 = {
+            "lora_mid": torch.empty(max_padded_w2, rank, dtype=dtype, device=device),
+            "s": torch.empty(0, dtype=torch.int32, device=device),
+            "tmp": torch.empty(tmp_size_w2, dtype=torch.uint8, device=device),
+            "tmp_expand": torch.empty(tmp_size_w2, dtype=torch.uint8, device=device),
+            "num_tokens_per_expert": torch.empty(E, dtype=torch.int32, device=device),
+            "expert_offsets_i32": torch.empty(E + 1, dtype=torch.int32, device=device),
+            # moe_permute intermediates for w2 — uses intermediate_size as input dim
+            "permuted_input_w13": torch.empty(
+                max_padded_w2, intermediate_size, dtype=dtype, device=device),
+            "expert_first_token_offset": torch.empty(
+                E + 1, dtype=torch.int64, device=device),
+            "inv_permuted_idx": torch.empty(
+                max_tokens_w2, top_k_w2, dtype=torch.int32, device=device),
+            "permuted_idx": torch.full(
+                (max_padded_w2,), max_padded_w2,
+                dtype=torch.int32, device=device),
+            "m_indices": torch.full(
+                (max_padded_w2,), -1, dtype=torch.int32, device=device),
+            "token_expert_indices": torch.arange(
+                0, max_tokens_w2 * top_k_w2,
+                dtype=torch.int32, device=device).reshape(max_tokens_w2, top_k_w2),
+            "topk_ids_i32": torch.empty(
+                max_tokens_w2, top_k_w2, dtype=torch.int32, device=device),
+            # Expand output: d_out = hidden_size for w2
+            "lora_expand_out": torch.empty(
+                max_padded_w2, hidden_size, dtype=dtype, device=device),
+            "inv_perm_flat_i64": torch.empty(
+                max_padded_w2, dtype=torch.int64, device=device),
+            "gathered_buf": torch.empty(
+                max_padded_w2, hidden_size, dtype=dtype, device=device),
+            # Metadata — key difference: top_k=1, max_tokens=num_tokens*top_k
+            "max_tokens": max_tokens_w2,
+            "top_k": top_k_w2,
             "num_experts": E,
             "global_num_experts": global_E,
         }
