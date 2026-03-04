@@ -136,10 +136,34 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
   // ==========================================================================
 #ifdef ENABLE_MOE_CUTLASS_SM90
   m.def(
+      "dispatch_moe_lora_prepare_pre(Tensor! permuted_idx, Tensor! m_indices, "
+      "Tensor! topk_ids_i32, Tensor topk_ids_src, "
+      "int max_padded, int num_tokens_topk) -> ()");
+  m.impl("dispatch_moe_lora_prepare_pre", torch::kCUDA, &dispatch_moe_lora_prepare_pre);
+
+  m.def(
+      "dispatch_moe_lora_prepare_post(Tensor! expert_offsets_i32, "
+      "Tensor! num_tokens_per_expert, Tensor expert_first_token_offset, "
+      "int num_experts) -> ()");
+  m.impl("dispatch_moe_lora_prepare_post", torch::kCUDA, &dispatch_moe_lora_prepare_post);
+
+  m.def(
       "dispatch_moe_shrink_packed(Tensor! y_packed, Tensor x_packed, "
       "Tensor expert_offsets_padded, Tensor num_tokens_per_expert, "
       "Tensor w_ptr, Tensor s, Tensor tmp) -> ()");
   m.impl("dispatch_moe_shrink_packed", torch::kCUDA, &dispatch_moe_shrink_packed);
+
+  m.def(
+      "dispatch_moe_shrink_packed_splitk(Tensor! y_packed, Tensor x_packed, "
+      "Tensor expert_offsets_padded, Tensor num_tokens_per_expert, "
+      "Tensor w_ptr, Tensor s, Tensor tmp, Tensor splitk_buf, "
+      "int split_k, int max_M_padded) -> ()");
+  m.impl("dispatch_moe_shrink_packed_splitk", torch::kCUDA, &dispatch_moe_shrink_packed_splitk);
+
+  m.def(
+      "dispatch_scatter_add_permuted(Tensor! y_output, Tensor src, "
+      "Tensor perm, float scale, int num_rows) -> ()");
+  m.impl("dispatch_scatter_add_permuted", torch::kCUDA, &dispatch_scatter_add_permuted);
 
   m.def(
       "dispatch_moe_expand_packed(Tensor! y_packed, Tensor x_packed, "

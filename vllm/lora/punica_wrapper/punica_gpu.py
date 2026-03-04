@@ -795,6 +795,29 @@ class PunicaWrapperGPU(PunicaWrapperBase):
                 # Call the registered custom op — opaque to torch.compile,
                 # so moe_permute's internal allocations are hidden from
                 # the graph tracer. CUDA graph safe.
+                # Get splitk_buf — use empty tensor if None (custom ops can't take None)
+                _splitk_buf = cutlass_lora_scratch.get("splitk_buf", None)
+                _split_k_val = cutlass_lora_scratch.get("split_k", 1)
+                _max_M_padded_val = cutlass_lora_scratch.get("max_M_padded", 0)
+                if _splitk_buf is None:
+                    _splitk_buf = cutlass_lora_scratch["s"]  # empty tensor placeholder
+
+                # Log split-K params being passed to custom op (first 3 calls only)
+                if not hasattr(self, '_splitk_punica_log_count'):
+                    self._splitk_punica_log_count = 0
+                self._splitk_punica_log_count += 1
+                if self._splitk_punica_log_count <= 3:
+                    import logging
+                    logging.getLogger("vllm.splitk").info(
+                        "SPLITK_PUNICA[call=%d]: Passing to custom op: "
+                        "split_k=%d, max_M_padded=%d, "
+                        "splitk_buf.numel=%d (0=placeholder), "
+                        "x_shape=%s, y_shape=%s",
+                        self._splitk_punica_log_count,
+                        _split_k_val, _max_M_padded_val,
+                        _splitk_buf.numel(),
+                        tuple(x.shape), tuple(y.shape))
+
                 torch.ops.vllm.cutlass_moe_lora_standalone(
                     y,
                     x,
@@ -817,10 +840,13 @@ class PunicaWrapperGPU(PunicaWrapperBase):
                     cutlass_lora_scratch["inv_perm_flat_i64"],
                     cutlass_lora_scratch["gathered_buf"],
                     cutlass_lora_scratch.get("tmp_expand", cutlass_lora_scratch["tmp"]),
+                    _splitk_buf,
                     cutlass_lora_scratch["num_experts"],
                     cutlass_lora_scratch["global_num_experts"],
                     cutlass_lora_scratch["top_k"],
                     cutlass_lora_scratch["max_tokens"],
+                    cutlass_lora_scratch.get("split_k", 1),
+                    cutlass_lora_scratch.get("max_M_padded", 0),
                     1.0,  # lora_scale
                 )
                 return

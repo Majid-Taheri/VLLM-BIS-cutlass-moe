@@ -630,8 +630,31 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         dtype = lora_config.lora_dtype
         device = self.device
 
+        # Split-K configuration for shrink GEMM (large K, small N).
+        # SPLIT_K=4 is a good default for hidden_size/intermediate_size ≥ 1024.
+        SPLIT_K = 1
+        # max_M_padded: worst-case tokens per expert (all tokens go to one expert)
+        max_M_padded_w13 = max_padded
+
         per_expert_bytes = (8 * 3 + 24 * 4 + 12)
-        tmp_size = per_expert_bytes * E + 128 + 4 * 1024 * 1024
+        # tmp needs to handle E * SPLIT_K sub-problems for split-K shrink
+        tmp_size = per_expert_bytes * E * SPLIT_K + 256 + 4 * 1024 * 1024
+
+        # Only enable split-K if d_in (hidden_size for w13) is divisible by SPLIT_K
+        w13_split_k = SPLIT_K if (hidden_size % SPLIT_K == 0) else 1
+
+        import logging
+        _sk_log = logging.getLogger("vllm.splitk")
+        _sk_log.info(
+            "SPLITK_ALLOC_W13: E=%d, SPLIT_K=%d, w13_split_k=%d, "
+            "hidden_size=%d, intermediate_size=%d, rank=%d, "
+            "max_padded=%d, max_M_padded=%d, "
+            "splitk_buf_elems=%s, tmp_size=%d",
+            E, SPLIT_K, w13_split_k,
+            hidden_size, intermediate_size, rank,
+            max_padded, max_M_padded_w13,
+            E * w13_split_k * max_M_padded_w13 * rank if w13_split_k > 1 else 'N/A',
+            tmp_size)
 
         self._cutlass_lora_scratch = {
             # CUTLASS GEMM scratch — SEPARATE tmp buffers for shrink and expand.
@@ -677,6 +700,13 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             "gathered_buf": torch.empty(
                 max_padded, max(hidden_size, intermediate_size * 2),
                 dtype=dtype, device=device),
+            # Split-K buffers for shrink GEMM (pre-allocated, CUDA graph safe)
+            # splitk_buf: [E * split_k * max_M_padded * rank] partial results
+            "splitk_buf": torch.empty(
+                E * w13_split_k * max_M_padded_w13 * rank,
+                dtype=dtype, device=device) if w13_split_k > 1 else None,
+            "split_k": w13_split_k,
+            "max_M_padded": max_M_padded_w13,
             # Metadata
             "max_tokens": max_tokens,
             "top_k": top_k,
@@ -694,7 +724,19 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         # Per-expert bytes for w2 GEMM workspace
         per_expert_bytes_w2 = (8 * 3 + 24 * 4 + 12)
         gemm_workspace_bytes = 8 * 1024 * 1024
-        tmp_size_w2 = per_expert_bytes_w2 * E + 256 + gemm_workspace_bytes
+        # Only enable split-K for w2 if intermediate_size is divisible by SPLIT_K
+        w2_split_k = SPLIT_K if (intermediate_size % SPLIT_K == 0) else 1
+        max_M_padded_w2 = max_padded_w2
+        # tmp for w2 needs to handle E * w2_split_k sub-problems
+        tmp_size_w2 = per_expert_bytes_w2 * E * w2_split_k + 256 + gemm_workspace_bytes
+
+        _sk_log.info(
+            "SPLITK_ALLOC_W2: E=%d, w2_split_k=%d, "
+            "intermediate_size=%d, rank=%d, "
+            "max_padded_w2=%d, max_M_padded_w2=%d, tmp_size_w2=%d",
+            E, w2_split_k,
+            intermediate_size, rank,
+            max_padded_w2, max_M_padded_w2, tmp_size_w2)
 
         self._cutlass_lora_scratch_w2 = {
             "lora_mid": torch.empty(max_padded_w2, rank, dtype=dtype, device=device),
@@ -727,6 +769,12 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 max_padded_w2, dtype=torch.int64, device=device),
             "gathered_buf": torch.empty(
                 max_padded_w2, hidden_size, dtype=dtype, device=device),
+            # Split-K buffers for w2 shrink GEMM
+            "splitk_buf": torch.empty(
+                E * w2_split_k * max_M_padded_w2 * rank,
+                dtype=dtype, device=device) if w2_split_k > 1 else None,
+            "split_k": w2_split_k,
+            "max_M_padded": max_M_padded_w2,
             # Metadata — key difference: top_k=1, max_tokens=num_tokens*top_k
             "max_tokens": max_tokens_w2,
             "top_k": top_k_w2,

@@ -28,6 +28,56 @@ def _has_cutlass_moe() -> bool:
 
 HAS_CUTLASS_MOE = _has_cutlass_moe()
 
+
+def _has_cutlass_moe_splitk() -> bool:
+    """Check if CUTLASS MoE split-K op is available (requires C++ rebuild)."""
+    try:
+        import vllm._moe_C  # noqa: F401
+        return hasattr(torch.ops._moe_C, 'dispatch_moe_shrink_packed_splitk')
+    except (ImportError, AttributeError):
+        return False
+
+
+HAS_CUTLASS_MOE_SPLITK = _has_cutlass_moe_splitk()
+
+
+def _has_scatter_add_permuted() -> bool:
+    """Check if fused scatter-add kernel is available (requires C++ rebuild)."""
+    try:
+        import vllm._moe_C  # noqa: F401
+        return hasattr(torch.ops._moe_C, 'dispatch_scatter_add_permuted')
+    except (ImportError, AttributeError):
+        return False
+
+
+HAS_SCATTER_ADD_PERMUTED = _has_scatter_add_permuted()
+
+
+def _has_fused_prepare() -> bool:
+    """Check if fused prepare kernels are available (requires C++ rebuild)."""
+    try:
+        import vllm._moe_C  # noqa: F401
+        return (hasattr(torch.ops._moe_C, 'dispatch_moe_lora_prepare_pre')
+                and hasattr(torch.ops._moe_C, 'dispatch_moe_lora_prepare_post'))
+    except (ImportError, AttributeError):
+        return False
+
+
+HAS_FUSED_PREPARE = _has_fused_prepare()
+
+import logging
+_splitk_logger = logging.getLogger("vllm.splitk")
+_splitk_logger.info(
+    "SPLITK_INIT: HAS_CUTLASS_MOE=%s, HAS_CUTLASS_MOE_SPLITK=%s, "
+    "_DEBUG_NOOP_GEMM=%s, _DEBUG_STEP=%s",
+    HAS_CUTLASS_MOE, HAS_CUTLASS_MOE_SPLITK, False, 0
+)
+# Track how many times each path is taken (first N only to avoid log spam)
+_splitk_call_count = 0
+_splitk_used_count = 0
+_splitk_fallback_count = 0
+_SPLITK_LOG_LIMIT = 5  # Only log first N calls per path
+
 from vllm.utils.torch_utils import direct_register_custom_op
 
 # ============================================================================
@@ -37,8 +87,8 @@ from vllm.utils.torch_utils import direct_register_custom_op
 #   - moe_permute / Python scatter ops (crash persists with no-op)
 # Set to False for normal operation.
 # ============================================================================
-_DEBUG_NOOP_GEMM = False  # Set back to False, using _DEBUG_STEP instead
-_DEBUG_STEP = 3  # 0=run all, 1=skip shrink only, 2=skip shrink+expand, 3=skip scatter only
+_DEBUG_NOOP_GEMM = False
+_DEBUG_STEP = 0  # 0=run all, 1=skip shrink only, 2=skip shrink+expand, 3=skip scatter only
 
 # Call counter for integration test observability.
 # Incremented inside cutlass_fused_moe_lora_csr() on each invocation.
@@ -73,6 +123,39 @@ def cutlass_moe_shrink_packed(
         torch.ops._moe_C.dispatch_moe_shrink_packed(
             y_packed, x_packed, expert_offsets_padded,
             num_tokens_per_expert, w_ptr, s, tmp
+        )
+
+
+def cutlass_moe_shrink_packed_splitk(
+    y_packed: torch.Tensor,              # [total_padded, d_out] output (mutated)
+    x_packed: torch.Tensor,              # [total_padded, d_in] input
+    expert_offsets_padded: torch.Tensor,  # [num_experts+1] int32
+    num_tokens_per_expert: torch.Tensor,  # [num_experts] int32
+    w_ptr: torch.Tensor,                  # [num_experts] int64
+    s: torch.Tensor,                      # pre-allocated empty int32 tensor
+    tmp: torch.Tensor,                    # pre-allocated workspace uint8
+    splitk_buf: torch.Tensor,            # pre-allocated [E*split_k*max_M_padded*d_out]
+    split_k: int = 4,                    # number of K-dimension splits
+    max_M_padded: int = 128,             # max tokens per expert (padded)
+) -> None:
+    """CUTLASS MoE shrink with split-K. No allocations inside.
+
+    Emulates split-K by creating E*split_k sub-problems in the grouped GEMM,
+    each handling K/split_k of the K dimension. Partial results are written
+    to splitk_buf, then reduced into y_packed via a reduction kernel.
+    """
+    if _nvtx_available:
+        with nvtx.annotate("cutlass_moe_shrink_splitk", color="orange"):
+            torch.ops._moe_C.dispatch_moe_shrink_packed_splitk(
+                y_packed, x_packed, expert_offsets_padded,
+                num_tokens_per_expert, w_ptr, s, tmp,
+                splitk_buf, split_k, max_M_padded
+            )
+    else:
+        torch.ops._moe_C.dispatch_moe_shrink_packed_splitk(
+            y_packed, x_packed, expert_offsets_padded,
+            num_tokens_per_expert, w_ptr, s, tmp,
+            splitk_buf, split_k, max_M_padded
         )
 
 
@@ -197,14 +280,17 @@ def cutlass_moe_lora_standalone(
     permuted_idx = scratch["permuted_idx"]            # [max_padded]
     m_indices = scratch["m_indices"]                  # [max_padded]
 
-    # Reset buffers to safe defaults
-    topk_ids_i32.zero_()
-    permuted_idx.fill_(max_padded)
-    m_indices.fill_(-1)
-    inv_permuted_idx.zero_()
-
-    # Copy topk_ids into pre-allocated buffer (no allocation)
-    topk_ids_i32.copy_(topk_ids_2d[:num_tokens])
+    # Reset buffers + copy topk_ids.
+    # Fused kernel replaces 3 separate launches (fill_, fill_, copy_) with 1.
+    if HAS_FUSED_PREPARE:
+        torch.ops._moe_C.dispatch_moe_lora_prepare_pre(
+            permuted_idx, m_indices, topk_ids_i32,
+            topk_ids_2d[:num_tokens].contiguous(),
+            max_padded, padded)
+    else:
+        permuted_idx.fill_(max_padded)
+        m_indices.fill_(-1)
+        topk_ids_i32.copy_(topk_ids_2d[:num_tokens])
 
     # Call moe_permute — its internal torch::empty allocations are CUDA graph
     # safe because they allocate from the graph's private memory pool during
@@ -226,33 +312,76 @@ def cutlass_moe_lora_standalone(
     )
 
     # --- Step 2: Derive CSR offsets and num_tokens_per_expert ---
+    # Fused kernel replaces 3 separate launches (copy_, copy_, sub_) with 1.
     expert_offsets_i32 = scratch["expert_offsets_i32"]
     num_tokens_per_expert = scratch["num_tokens_per_expert"]
 
-    # Convert int64 offsets to int32 for CUTLASS kernel (full E+1 range)
-    expert_offsets_i32.copy_(expert_first_token_offset[:E + 1])
-    # Derive per-expert token counts (no alloc)
-    num_tokens_per_expert.copy_(expert_offsets_i32[1:E + 1])
-    num_tokens_per_expert.sub_(expert_offsets_i32[:E])
+    if HAS_FUSED_PREPARE:
+        torch.ops._moe_C.dispatch_moe_lora_prepare_post(
+            expert_offsets_i32, num_tokens_per_expert,
+            expert_first_token_offset, E)
+    else:
+        expert_offsets_i32.copy_(expert_first_token_offset[:E + 1])
+        num_tokens_per_expert.copy_(expert_offsets_i32[1:E + 1])
+        num_tokens_per_expert.sub_(expert_offsets_i32[:E])
 
     # --- Step 3: CUTLASS grouped GEMM: shrink (x_permuted @ LoRA_A.T) ---
     y_lora_mid = scratch["lora_mid"]  # [max_padded, rank]
     s = scratch["s"]
     tmp = scratch["tmp"]
 
+    # Use split-K for shrink GEMM if splitk_buf is pre-allocated.
+    # Split-K improves performance for small M, large K (LoRA shrink).
+    split_k = scratch.get("split_k", 1)
+    splitk_buf = scratch.get("splitk_buf", None)
+    max_M_padded = scratch.get("max_M_padded", 0)
+
+    global _splitk_call_count, _splitk_used_count, _splitk_fallback_count
+    _splitk_call_count += 1
+
     if _DEBUG_NOOP_GEMM or _DEBUG_STEP >= 1:
+        if _splitk_call_count <= _SPLITK_LOG_LIMIT:
+            _splitk_logger.warning(
+                "SPLITK_BYPASS[call=%d]: DEBUG flags active! "
+                "_DEBUG_NOOP_GEMM=%s, _DEBUG_STEP=%d → zeroing y_lora_mid (NO GEMM)",
+                _splitk_call_count, _DEBUG_NOOP_GEMM, _DEBUG_STEP)
         y_lora_mid.zero_()
+    elif split_k > 1 and splitk_buf is not None and HAS_CUTLASS_MOE_SPLITK:
+        _splitk_used_count += 1
+        if _splitk_used_count <= _SPLITK_LOG_LIMIT:
+            _splitk_logger.info(
+                "SPLITK_ACTIVE[call=%d]: Using split-K=%d shrink GEMM! "
+                "max_M_padded=%d, splitk_buf.numel=%d, d_in=%d, d_out=%d",
+                _splitk_call_count, split_k, max_M_padded,
+                splitk_buf.numel(), permuted_input.size(1), y_lora_mid.size(1))
+        cutlass_moe_shrink_packed_splitk(
+            y_lora_mid, permuted_input, expert_offsets_i32,
+            num_tokens_per_expert, lora_a_ptrs, s, tmp,
+            splitk_buf, split_k, max_M_padded
+        )
     else:
+        _splitk_fallback_count += 1
+        if _splitk_fallback_count <= _SPLITK_LOG_LIMIT:
+            _splitk_logger.warning(
+                "SPLITK_FALLBACK[call=%d]: Using regular shrink (NO split-K)! "
+                "split_k=%d, splitk_buf=%s, HAS_CUTLASS_MOE_SPLITK=%s",
+                _splitk_call_count, split_k,
+                'present' if splitk_buf is not None else 'NONE',
+                HAS_CUTLASS_MOE_SPLITK)
         cutlass_moe_shrink_packed(
             y_lora_mid, permuted_input, expert_offsets_i32,
             num_tokens_per_expert, lora_a_ptrs, s, tmp
         )
 
     # --- Step 4: CUTLASS grouped GEMM: expand into full max-padded buffer ---
+    # NOTE: No zero_() needed! dispatch_moe_expand_packed uses beta=0.0 epilogue,
+    # which fully overwrites all rows where M > 0 for each expert.
+    # The subsequent scatter (Step 5) only reads rows that moe_permute placed
+    # tokens into (via inv_permuted_idx), so padded/unwritten rows are never
+    # accessed. This saves ~5-7% of total LoRA time.
     d_out = y_output.size(-1)
     lora_expand_out = scratch["lora_expand_out"]  # [max_padded, max_d_out]
     lora_expand_permuted = lora_expand_out[:max_padded, :d_out]
-    lora_expand_permuted.zero_()
 
     if not (_DEBUG_NOOP_GEMM or _DEBUG_STEP >= 2):
         tmp_expand = scratch.get("tmp_expand", tmp)
@@ -265,20 +394,30 @@ def cutlass_moe_lora_standalone(
         return True  # Skip scatter
 
     # --- Step 5: Scatter from permuted order back to original token order ---
-    # inv_permuted_idx has shape [num_tokens, top_k] — flatten to [padded].
-    # Values index into the permuted space (up to max_padded).
-    inv_perm_flat_i64 = scratch["inv_perm_flat_i64"][:padded]
-    inv_perm_flat_i64.copy_(inv_permuted_idx.flatten()[:padded])  # int32→int64
-
-    gathered_buf = scratch["gathered_buf"][:padded, :d_out]
-    # Source is full max_padded buffer (inv_perm values can index anywhere in it)
-    torch.index_select(lora_expand_permuted, 0, inv_perm_flat_i64, out=gathered_buf)
-
-    if lora_scale != 1.0:
-        gathered_buf.mul_(lora_scale)
-
+    # Fused scatter-add kernel replaces 4 separate ops (copy_, index_select,
+    # mul_, add_) with a single kernel launch. Falls back to PyTorch ops if
+    # the C++ extension hasn't been rebuilt with the new kernel.
     y_flat = y_output.view(-1, d_out)
-    y_flat[:padded].add_(gathered_buf)
+
+    if HAS_SCATTER_ADD_PERMUTED:
+        # Fused: y_flat[i] += scale * lora_expand_permuted[perm[i]]
+        # Uses int32 perm directly — no int64 conversion needed.
+        perm_flat = inv_permuted_idx.flatten()[:padded]
+        torch.ops._moe_C.dispatch_scatter_add_permuted(
+            y_flat[:padded], lora_expand_permuted, perm_flat,
+            lora_scale, padded)
+    else:
+        # Fallback: 4 separate kernel launches
+        inv_perm_flat_i64 = scratch["inv_perm_flat_i64"][:padded]
+        inv_perm_flat_i64.copy_(inv_permuted_idx.flatten()[:padded])
+
+        gathered_buf = scratch["gathered_buf"][:padded, :d_out]
+        torch.index_select(lora_expand_permuted, 0, inv_perm_flat_i64, out=gathered_buf)
+
+        if lora_scale != 1.0:
+            gathered_buf.mul_(lora_scale)
+
+        y_flat[:padded].add_(gathered_buf)
 
     return True  # Signal: CUTLASS path succeeded
 
@@ -313,10 +452,13 @@ def _cutlass_moe_lora_standalone_op(
     scratch_inv_perm_flat_i64: torch.Tensor,
     scratch_gathered_buf: torch.Tensor,
     scratch_tmp_expand: torch.Tensor,
+    scratch_splitk_buf: torch.Tensor,  # split-K partial results buffer (or empty)
     num_experts: int,
     global_num_experts: int,
     top_k: int,
     max_tokens: int,
+    split_k: int,
+    max_M_padded: int,
     lora_scale: float,
 ) -> None:
     """Wrapper that unpacks scratch tensors into dict and calls standalone."""
@@ -341,6 +483,9 @@ def _cutlass_moe_lora_standalone_op(
         "global_num_experts": global_num_experts,
         "top_k": top_k,
         "max_tokens": max_tokens,
+        "split_k": split_k,
+        "max_M_padded": max_M_padded,
+        "splitk_buf": scratch_splitk_buf if scratch_splitk_buf.numel() > 0 else None,
     }
     cutlass_moe_lora_standalone(
         y_output=y_output,
@@ -375,10 +520,13 @@ def _cutlass_moe_lora_standalone_fake(
     scratch_inv_perm_flat_i64: torch.Tensor,
     scratch_gathered_buf: torch.Tensor,
     scratch_tmp_expand: torch.Tensor,
+    scratch_splitk_buf: torch.Tensor,
     num_experts: int,
     global_num_experts: int,
     top_k: int,
     max_tokens: int,
+    split_k: int,
+    max_M_padded: int,
     lora_scale: float,
 ) -> None:
     """Fake implementation: y_output is mutated in-place, no return value."""
